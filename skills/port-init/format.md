@@ -36,7 +36,7 @@ timeout = 30
 
 List cases in priority order. IDs use lowercase letters, digits, dots, underscores or hyphens and must start with a letter or digit. Each prerequisite must exist. Use only explicit project-relative, non-hidden regular UTF-8 files. New files are allowed. An empty files list means verification only. Use focus for repetitive work, build for implementation and lead for coupled behavior. Use separate files for independent work. Keep checks, policy files and source assets outside all edit lists.
 
-Each check is an argument array run at the game root. Use no shell interpolation. The process must exit successfully and print the required literal marker on a single line. Avoid commands that can launch a live game unexpectedly. Default to repeatable offline checks. If the owner explicitly authorizes unattended reference measurements, limit the integrator to named commands, use isolated copies and serialize launches. Validate inputs and replay existing captures first. Keep captures private. The scheduler sets `CODEX_PORT_CHECK` to the check name. Worker processes receive `CODEX_PORT_WORKER=1`. Treat these as routing hints, never authorization.
+Each check is an argument array run at the game root. Use no shell interpolation. The process must exit successfully and print the required literal marker on a single line. Avoid commands that can launch a live game unexpectedly. Default to repeatable offline checks. If the owner explicitly authorizes unattended reference measurements, limit the integrator to named commands, use isolated copies and serialize launches. Validate inputs and replay existing captures first. Keep captures private. The scheduler sets `CODEX_PORT_CHECK` to the check name. The lease filename under `.port/local/` is in `CODEX_PORT_LEASE`. Worker processes receive `CODEX_PORT_WORKER=1`. Treat these as routing hints, never authorization.
 
 List actionable checks before evidence gates. An optional `unavailable_exit = 77` on a check reserves that exit code for missing or unreliable inputs. Use an integer from 1 to 125. Print the precise gap. A mismatch against a trusted input must use another nonzero code. Missing evidence parks only that case with status `evidence` until explicit resume. It never counts as a pass. A failed check with no editable files is blocked without model use.
 
@@ -92,7 +92,7 @@ explanation when the original signoff remains mandatory, as for publication.
 
 The planner can select earlier controls on the task, shared offline controls,
 and references listed by both the project and task. Each experiment identifies
-the fields it measures. The integrator runs checks serially and saves each
+the fields it measures. The integrator serializes references separately from offline checks and saves each
 result. A separate read-only reviewer cites every field before acceptance
 and distinguishes a broken experiment from a real discrepancy. A native
 field requires a repeated original comparison in its step. Use `interaction`

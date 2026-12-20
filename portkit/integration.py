@@ -62,11 +62,18 @@ def apply(project, task, before, result, folder):
     journal.unlink()
 
 
+def lease_name(project, key):
+    references = project.config.get("verification", {}).get("references", [])
+    return "offline-check.json" if references and key not in references else "check.json"
+
+
 def reconcile(project):
-    lease = project.local / "check.json"
-    if lease.exists():
+    for name in ("check.json", "offline-check.json"):
+        lease = project.local / name
+        if not lease.exists():
+            continue
         info = json.loads(lease.read_text())
-        require("pid" in info, "Interrupted check launch. Reconcile check.json before resume.")
+        require("pid" in info, f"Interrupted check launch. Reconcile {name} before resume.")
         try:
             os.killpg(info["pid"], 0)
         except ProcessLookupError:
@@ -90,9 +97,9 @@ class EvidenceUnavailable(Exception):
 async def check(project, key, folder, *, spec_path=None):
     spec = project.checks[key]
     log = folder / (digest(key.encode())[:16] + ".log")
-    lease = project.local / "check.json"
+    lease = project.local / lease_name(project, key)
     require(not lease.exists(), "Outstanding check. Reconcile before continuing.")
-    env = {**os.environ, "CODEX_PORT_CHECK": key}
+    env = {**os.environ, "CODEX_PORT_CHECK": key, "CODEX_PORT_LEASE": lease.name}
     env.pop("CODEX_PORT_SPEC", None)
     if spec_path is not None:
         env["CODEX_PORT_SPEC"] = str(spec_path)

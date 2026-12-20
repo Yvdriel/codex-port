@@ -197,6 +197,49 @@ pass = "ONE PASS"
         subprocess.run([sys.executable, ENTRY, "start"], cwd=self.root, timeout=15, check=True)
         self.assertEqual(self.state()["phase"], "complete")
 
+    def test_reference_and_offline_overlap_but_writes_wait(self):
+        from portkit.scheduler import Scheduler
+        self.p.config["verification"] = {"references": ["live"]}
+        code = """import os, time
+from pathlib import Path
+key = os.environ["CODEX_PORT_CHECK"]
+lease = os.environ["CODEX_PORT_LEASE"]
+assert lease == ("check.json" if key == "live" else "offline-check.json")
+assert (Path(".port/local") / lease).exists()
+Path(key).touch()
+for _ in range(150):
+    if Path("live").exists() and Path("offline").exists():
+        break
+    time.sleep(.02)
+else:
+    raise RuntimeError("no concurrent check")
+time.sleep(.05)
+print("PASS")
+"""
+        for key in ("live", "offline"):
+            self.p.checks[key] = dict(argv=[sys.executable, "-c", code], **{"pass": "PASS"})
+
+        async def run():
+            s = Scheduler(self.p, self.db)
+            async def batch(key, folder):
+                async with s.readers:
+                    await s.verify(dict(checks=[key]), self.p.local / folder)
+            a = asyncio.create_task(batch("live", "a"))
+            b = asyncio.create_task(batch("offline", "b"))
+            await asyncio.sleep(0)
+            async with s.writing():
+                self.assertTrue(a.done() and b.done())
+                self.assertFalse(list(self.p.local.glob("*check.json")))
+            await asyncio.gather(a, b)
+            await asyncio.gather(batch("live", "c"), batch("live", "d"))
+        asyncio.run(asyncio.wait_for(run(), 8))
+
+    def test_offline_lease_must_be_reconciled(self):
+        import os
+        (self.p.local / "offline-check.json").write_text(json.dumps({"pid": os.getpgrp()}))
+        with self.assertRaisesRegex(ValueError, "still running"):
+            reconcile(self.p)
+
     def test_outstanding_check_is_not_replayed(self):
         import os
         (self.p.local / "check.json").write_text(json.dumps({"pid": os.getpgrp()}))

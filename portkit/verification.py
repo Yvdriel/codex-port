@@ -3,7 +3,7 @@ import asyncio
 import json
 from uuid import uuid4
 
-from .integration import EvidenceUnavailable, atomic, check, hashes
+from .integration import EvidenceUnavailable, atomic, hashes
 from .project import digest, meta, put, require, target
 from .worker import TEXT, obj
 
@@ -169,7 +169,7 @@ def fingerprint(p, task, plan):
 
 
 async def evaluate(s, task, folder, missing):
-    """Called under the integration lock. Release it before asking a model."""
+    """Keep inputs stable for this batch. Release them before asking a model."""
     p, key = s.p, task["id"]
     data = state(p, s.db, key)
     if task.get("missing_marker", "") not in str(missing):
@@ -197,11 +197,11 @@ async def evaluate(s, task, folder, missing):
             for control in step["checks"]:
                 if control not in logs:
                     s.guard()
-                    log = await check(p, control, case)
+                    log = await s.run_check(control, case)
                     logs[control] = str(log.relative_to(p.root))
             if step["test"]:
                 s.guard()
-                result = await check(p, cfg["runner"], case, spec_path=case / "experiment.json")
+                result = await s.run_check(cfg["runner"], case, spec_path=case / "experiment.json")
                 if marker := cfg.get("paired_marker"):
                     paired = marker in result.read_text(errors="replace").splitlines()
         except ValueError as exc:

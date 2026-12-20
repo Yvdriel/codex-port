@@ -2,11 +2,12 @@
 import asyncio
 import json
 import time
+from contextlib import AsyncExitStack, asynccontextmanager
 from uuid import uuid4
 
 from . import verification as v
 from .baseline import migrate
-from .integration import EvidenceUnavailable, apply, atomic, check, hashes, reconcile
+from .integration import EvidenceUnavailable, apply, atomic, check, hashes, lease_name, reconcile
 from .project import Project, event, meta, put, require
 from .worker import run_worker
 
@@ -16,6 +17,8 @@ class Scheduler:
         self.p, self.db, self.worker = project, db, worker
         self.inputs = self.timestamps()
         self.serial = asyncio.Lock()
+        self.readers = asyncio.Semaphore(project.pool)
+        self.lanes = {name: asyncio.Lock() for name in ("offline-check.json", "check.json")}
         self.active = {}
         self.preparing = set()
         self.prepared = set()
@@ -77,9 +80,24 @@ class Scheduler:
                 self.db.execute("UPDATE jobs SET retry=? WHERE id=?", (time.time() + delay, key))
                 event(self.db, key, "retry", note)
 
+    @asynccontextmanager
+    async def writing(self):
+        # Drain complete verification batches before changing their inputs.
+        # Only one writer may acquire permits, even on cancellation.
+        async with self.serial, AsyncExitStack() as stack:
+            for _ in range(self.p.pool):
+                await stack.enter_async_context(self.readers)
+            self.guard()
+            yield
+
+    async def run_check(self, key, folder, **kwargs):
+        async with self.lanes[lease_name(self.p, key)]:
+            self.guard()
+            return await check(self.p, key, folder, **kwargs)
+
     async def control(self, key, folder):
         try:
-            await check(self.p, key, folder)
+            await self.run_check(key, folder)
         except EvidenceUnavailable as exc:
             if key not in self.gates:
                 raise
@@ -105,9 +123,8 @@ class Scheduler:
         folder = self.p.local / "runs" / uuid4().hex
         folder.mkdir(parents=True)
         try:
-            async with self.serial:
-                self.guard()
-                await check(self.p, task["evidence_gate"], folder)
+            async with self.readers:
+                await self.run_check(task["evidence_gate"], folder)
         except EvidenceUnavailable as exc:
             if task.get("missing_marker", "") in str(exc):
                 try:
@@ -158,7 +175,7 @@ class Scheduler:
             number = 0
             while True:
                 try:
-                    async with self.serial:
+                    async with self.readers:
                         self.guard()
                         await self.verify(task, folder / ("precheck" if not number else f"recheck-{number}"))
                 except v.Request as request:
@@ -193,8 +210,7 @@ class Scheduler:
                 else:
                     self.fail(key, result["summary"], permanent=True)
                 return
-            async with self.serial:
-                self.guard()
+            async with self.writing():
                 apply(self.p, task, before, result, folder)
                 self.record(key, "checking", result["summary"])
                 await self.verify(task, folder / "checks")
