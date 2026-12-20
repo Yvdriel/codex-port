@@ -1,0 +1,94 @@
+"""One writer. Keep before/after hashes for interrupted changes."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import tempfile
+
+from .project import digest, require, target
+from .worker import stop_process
+
+
+def atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+        if path.exists():
+            os.fchmod(handle.fileno(), path.stat().st_mode & 0o777)
+    os.replace(handle.name, path)
+
+
+def hashes(project, files):
+    result = {}
+    for name in files:
+        path = target(project.root, name)
+        result[name] = digest(path.read_bytes()) if path.exists() else None
+    return result
+
+
+def apply(project, task, before, result, folder):
+    require(result["outcome"] == "proposed" and isinstance(result["edits"], list),
+            "Expected a proposed change")
+    updates = {}
+    for edit in result["edits"]:
+        name, old, new = (edit[k] for k in ("path", "old", "new"))
+        require(name in task["files"] and isinstance(new, str), f"Outside task scope: {name}")
+        path = target(project.root, name)
+        if name not in updates:
+            updates[name] = path.read_bytes().decode() if path.exists() else None
+        text = updates[name]
+        if text is None:
+            require(old == "", f"Missing file: {name}")
+            updates[name] = new
+        else:
+            require(old and text.count(old) == 1, f"Expected unique edit context in {name}")
+            updates[name] = text.replace(old, new, 1)
+    require(hashes(project, task["files"]) == before, "Files changed during work")
+    if not updates:
+        return
+    after = {name: digest(text.encode()) for name, text in updates.items()}
+    for name in updates:
+        if before[name] is not None:
+            atomic(folder / "before" / name, target(project.root, name).read_bytes())
+    journal = project.local / "integration.json"
+    require(not journal.exists(), "Outstanding integration")
+    atomic(journal, json.dumps({"before": before, "after": after,
+                                "attempt": str(folder.relative_to(project.local))}).encode())
+    for name, text in updates.items():
+        require(hashes(project, [name])[name] == before[name], f"Concurrent edit: {name}")
+        atomic(target(project.root, name), text.encode())
+    require(hashes(project, updates) == after, "Concurrent modification")
+    journal.unlink()
+
+
+def reconcile(project):
+    journal = project.local / "integration.json"
+    if journal.exists():
+        data = json.loads(journal.read_text())
+        current = hashes(project, data["after"])
+        require(current == data["after"] or all(value == data["before"][key]
+                for key, value in current.items()),
+                "Mixed integration. Inspect integration.json and restore or finish that batch.")
+        journal.unlink()
+
+
+async def check(project, key, folder):
+    spec = project.checks[key]
+    log = folder / (digest(key.encode())[:16] + ".log")
+    with log.open("xb") as out:
+        proc = await asyncio.create_subprocess_exec(*spec["argv"], cwd=project.root,
+            stdout=out, stderr=out, stdin=asyncio.subprocess.DEVNULL, start_new_session=True)
+        try:
+            await asyncio.wait_for(proc.wait(), spec.get("timeout", 300))
+        finally:
+            if proc.returncode is None:
+                await stop_process(proc)
+    with log.open(errors="replace") as stream:
+        matched = any(spec["pass"] in line for line in stream)
+    if proc.returncode or not matched:
+        with log.open("rb") as stream:
+            stream.seek(max(0, log.stat().st_size - 900))
+            tail = stream.read().decode(errors="replace")
+        raise ValueError(f"{key} exit={proc.returncode}, expected {spec['pass']!r}. {tail}")

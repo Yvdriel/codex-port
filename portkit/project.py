@@ -40,7 +40,7 @@ def target(root, name):
 
 
 def validate(tasks, checks, root):
-    ids, files = set(), set()
+    ids, files = set(), {}
     require(isinstance(tasks, list) and tasks, "Expected roadmap tasks")
     for item in tasks:
         key = item["id"]
@@ -57,8 +57,7 @@ def validate(tasks, checks, root):
         require(item.get("role", "build") in ("focus", "build", "lead"), f"{key}: role")
         for name in item["files"]:
             target(root, name)
-            require(name.casefold() not in files or name in files, f"Path alias: {name}")
-            files.add(name)
+            require(files.setdefault(name.casefold(), name) == name, f"Path alias: {name}")
     pending = {t["id"]: set(t["needs"]) for t in tasks}
     while pending:
         ready = {k for k, deps in pending.items() if not deps}
