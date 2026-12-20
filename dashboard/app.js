@@ -16,7 +16,7 @@ function render(data) {
   byId("stats").textContent = [
     count("verified") + " / " + tasks.length + " verified",
     count("working") + " working", count("checking") + " checking",
-    count("blocked") + " blocked", count("retry") + " retrying",
+    count("evidence") + " need evidence", count("blocked") + " blocked", count("retry") + " retrying",
     tokens.toLocaleString() + " reported tokens"
   ].join("   ·   ");
   const expanded = new Set([...document.querySelectorAll("details[open]")].map(d => d.dataset.id));

@@ -5,7 +5,7 @@ import time
 from uuid import uuid4
 
 from .baseline import migrate
-from .integration import apply, atomic, check, hashes, reconcile
+from .integration import EvidenceUnavailable, apply, atomic, check, hashes, reconcile
 from .project import Project, event, meta, require
 from .worker import run_worker
 
@@ -41,7 +41,7 @@ class Scheduler:
             migrate(self.p, self.db)
             if mode == "resume":
                 self.db.execute("""UPDATE jobs SET status='pending', failures=0, retry=0
-                                   WHERE status IN ('blocked','retry')""")
+                                   WHERE status IN ('blocked','retry','evidence')""")
             for row in self.db.execute("SELECT id FROM jobs WHERE status IN ('working','checking')").fetchall():
                 event(self.db, row[0], "pending", "Recovered incomplete attempt. Recheck first.")
             event(self.db, "", "running", mode)
@@ -97,6 +97,9 @@ class Scheduler:
                 else:
                     self.record(key, "verified", "Existing behavior passed all checks")
                     return
+            if not task["files"]:
+                self.fail(key, discrepancy, permanent=True)
+                return
             before = hashes(self.p, task["files"])
             self.record(key, "working", discrepancy)
             prior = (row["note"] + "\n" + discrepancy)[-1800:]
@@ -112,6 +115,8 @@ class Scheduler:
                 self.record(key, "checking", result["summary"])
                 await self.verify(task, folder / "checks")
                 self.record(key, "verified", result["summary"])
+        except EvidenceUnavailable as exc:
+            self.record(key, "evidence", exc)
         except (PermissionError, FileNotFoundError) as exc:
             self.fail(key, exc, permanent=True)
         except Exception as exc:
@@ -133,7 +138,10 @@ class Scheduler:
             except Exception as exc:
                 failed = {k for k, t in self.p.items.items() if key in t["checks"]}
                 for k in failed:
-                    self.fail(k, exc)
+                    if isinstance(exc, EvidenceUnavailable):
+                        self.record(k, "evidence", exc)
+                    else:
+                        self.fail(k, exc)
                 while True:
                     children = {k for k, t in self.p.items.items() if failed.intersection(t["needs"])} - failed
                     if not children:
@@ -187,7 +195,7 @@ class Scheduler:
                 elif waiting:
                     await asyncio.sleep(0.5)
                 else:
-                    self.record("", "blocked", "No runnable case. Inspect blocked prerequisites.")
+                    self.record("", "blocked", "No runnable case. Inspect missing evidence and blocked prerequisites.")
                     return
         finally:
             for task in self.active.values():

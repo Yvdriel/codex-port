@@ -49,7 +49,8 @@ async def run_worker(project, task, failures, last, folder, report, command=None
     command = command or ["codex", "app-server", "-c", "model_auto_compact_token_limit=48000"]
     with (folder / "worker.log").open("xb") as err:
         proc = await asyncio.create_subprocess_exec(
-            *command, cwd=project.root, stdin=asyncio.subprocess.PIPE,
+            *command, cwd=project.root, env={**os.environ, "CODEX_PORT_WORKER": "1"},
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=err, start_new_session=True, limit=8 << 20)
         sequence = 0
 
@@ -102,7 +103,8 @@ Return proposed minimal edits as unique literal old/new substrings, sequentially
 only in the listed files. Use empty old only to create a new file. No edits if already
 correct. Keep existing behavior and acceptance tests. Never weaken a check or fake output.
 Explain the cause and evidence briefly. On repeated failure try a different hypothesis.
-Return blocked for missing evidence, permissions, scope or a required decision.
+Fix the first demonstrated discrepancy even if later checks need more evidence.
+Never invent evidence. Return blocked if the current fix lacks evidence, scope or permission.
 """ + json.dumps(brief)
                 turn = await request("turn/start", threadId=tid, effort=effort,
                                      input=[{"type": "text", "text": prompt}], outputSchema=RESULT)

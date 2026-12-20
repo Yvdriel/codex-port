@@ -18,7 +18,7 @@ details[open] p{white-space:pre-wrap}
 b{background:#e8edeb;border-radius:4px;padding:.06rem .5rem}
 b[data-state=verified],b[data-state=complete]{background:#d5f6df;color:#165539}
 b[data-state=working],b[data-state=checking]{background:#dfecff;color:#214589}
-b[data-state=blocked],b[data-state=retry]{background:#ffe5cb;color:#973817}
+b[data-state=evidence],b[data-state=blocked],b[data-state=retry]{background:#ffe5cb;color:#973817}
 ol{list-style:none;padding:0}
 li{flex-wrap:wrap;gap:.2rem;border-bottom:1px solid #d5dfd9;padding:.65rem 0}
 li p{margin:0;width:100%;font-size:.92rem}

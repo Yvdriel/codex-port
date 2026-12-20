@@ -104,6 +104,61 @@ pass = "ONE PASS"
         asyncio.run(execute(self.p, self.db, "resume", stall))
         self.assertEqual(self.state()["phase"], "complete")
 
+    def test_wait_for_evidence_without_worker_or_false_completion(self):
+        missing = self.root / "missing.py"
+        missing.write_text("import sys\nprint('missing capture')\nsys.exit(77)\n")
+        self.p.checks["capture"] = {"argv": [sys.executable, "missing.py"],
+                                    "pass": "TRACE OK", "unavailable_exit": 77}
+        self.p.items["a"]["checks"].append("capture")
+        self.p.checks["other"] = {"argv": [sys.executable, "-c", "print('OTHER')"], "pass": "OTHER"}
+        self.p.items["b"].update(needs=[], files=[], checks=["other"])
+        calls = []
+
+        async def change(project, task, *args):
+            calls.append(task["id"])
+            return {"outcome": "proposed", "summary": "fix counter",
+                    "edits": [{"path": "counter.txt", "old": "0", "new": "1"}]}
+
+        asyncio.run(execute(self.p, self.db, "start", change))
+        a, b = self.state()["tasks"]
+        self.assertEqual((a["status"], b["status"]), ("evidence", "verified"))
+        self.assertIn("missing capture", a["note"])
+        self.assertEqual(a["failures"], 0)
+        self.assertEqual(self.state()["phase"], "blocked")
+        asyncio.run(execute(self.p, self.db, "resume", change))
+        self.assertEqual(self.state()["tasks"][0]["status"], "evidence")
+        missing.write_text("print('TRACE OK')\n")
+        asyncio.run(execute(self.p, self.db, "resume", change))
+        self.assertEqual(calls, ["a"])
+        self.assertEqual(self.state()["phase"], "complete")
+
+    def test_integrated_run_loses_evidence(self):
+        (self.root / "counter.txt").write_text("1")
+        self.p.checks["counter"]["unavailable_exit"] = 77
+        (self.root / "test.py").write_text(
+            "from pathlib import Path\nimport os\n"
+            "assert os.environ['CODEX_PORT_CHECK'] == 'counter'\n"
+            "p=Path('calls')\nn=int(p.read_text()) if p.exists() else 0\n"
+            "p.write_text(str(n+1))\nprint('ONE PASS')\nif n>=2: raise SystemExit(77)\n")
+        asyncio.run(execute(self.p, self.db, "start"))
+        self.assertEqual(self.state()["phase"], "blocked")
+        self.assertEqual([t["status"] for t in self.state()["tasks"]], ["evidence", "evidence"])
+
+    def test_verify_only_failure_skips_model(self):
+        self.p.items["a"]["files"] = []
+        asyncio.run(execute(self.p, self.db, "start", None))
+        a, b = self.state()["tasks"]
+        self.assertEqual((a["status"], a["failures"], b["status"]), ("blocked", 1, "pending"))
+        self.assertIn("exit=0", a["note"])
+
+    def test_invalid_evidence_exit(self):
+        path = self.base / "profile.toml"
+        original = path.read_text()
+        for code in ("0", "true", "-1", "126"):
+            path.write_text(original + f"unavailable_exit = {code}\n")
+            with self.assertRaisesRegex(ValueError, "unavailable_exit"):
+                Project(self.root)
+
     def test_pause(self):
         async def pause(*args):
             self.p.stop.touch()

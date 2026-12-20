@@ -87,6 +87,9 @@ class Project:
         require(1 <= self.pool <= 32 and 1 <= self.timeout <= 7200, "Invalid workers or timeout")
         self.checks = self.config["checks"]
         for key, check in self.checks.items():
+            if "unavailable_exit" in check:
+                code = check["unavailable_exit"]
+                require(type(code) is int and 1 <= code <= 125, f"Invalid unavailable_exit for {key}")
             argv = check["argv"]
             require(isinstance(argv, list) and argv and all(isinstance(s, str) for s in argv)
                     and isinstance(check["pass"], str) and check["pass"].strip()
