@@ -1,0 +1,164 @@
+"""Project boundaries, roadmap validation and durable run state."""
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import sqlite3
+import time
+import tomllib
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def find_root(start):
+    start = start.resolve()
+    for path in (start, *start.parents):
+        if (path / ".port/profile.toml").is_file():
+            return path
+        if (path / ".git").exists():
+            break
+    raise ValueError("No project here. Run $port-init at the project root first.")
+
+
+def target(root, name):
+    require(isinstance(name, str) and name and "\n" not in name, "Invalid path")
+    path = root / name
+    require(not Path(name).is_absolute() and ".." not in Path(name).parts
+            and path.resolve() == path and name == path.relative_to(root).as_posix()
+            and all(not x.startswith(".") and x != "AGENTS.md" for x in Path(name).parts),
+            f"Unsafe or reserved path: {name}")
+    require(not path.exists() or (path.is_file() and path.stat().st_nlink == 1),
+            f"Expected a regular file: {name}")
+    return path
+
+
+def validate(tasks, checks, root):
+    ids, files = set(), set()
+    require(isinstance(tasks, list) and tasks, "Expected roadmap tasks")
+    for item in tasks:
+        key = item["id"]
+        require(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", key) and key not in ids,
+                f"Duplicate or invalid id: {key}")
+        ids.add(key)
+        for field in ("goal", "milestone", "accept"):
+            require(isinstance(item[field], str) and item[field].strip(), f"{key}: {field}")
+        for field in ("needs", "files", "checks"):
+            values = item[field]
+            require(isinstance(values, list) and len(values) == len(set(values)),
+                    f"{key}: invalid {field}")
+        require(item["checks"] and set(item["checks"]) <= checks.keys(), f"{key}: missing check")
+        require(item.get("role", "build") in ("focus", "build", "lead"), f"{key}: role")
+        for name in item["files"]:
+            target(root, name)
+            require(name.casefold() not in files or name in files, f"Path alias: {name}")
+            files.add(name)
+    pending = {t["id"]: set(t["needs"]) for t in tasks}
+    while pending:
+        ready = {k for k, deps in pending.items() if not deps}
+        require(ready, f"Dependency cycle or unknown prerequisite: {pending}")
+        pending = {k: deps - ready for k, deps in pending.items() if k not in ready}
+
+
+class Project:
+    def __init__(self, root):
+        self.root = root.resolve()
+        self.base = self.root / ".port"
+        self.local = self.base / "local"
+        self.db = self.local / "state.sqlite"
+        self.stop = self.local / "STOP"
+        for path in (self.base, self.local, self.db, self.stop, self.base / "profile.toml",
+                     self.base / "roadmap.json"):
+            require(not path.is_symlink(), f"Symlink not supported: {path}")
+        config = (self.base / "profile.toml").read_bytes()
+        roadmap = (self.base / "roadmap.json").read_bytes()
+        self.version = digest(config + b"\0" + roadmap)
+        self.config = tomllib.loads(config.decode())
+        require(self.config["schema"] == 1 and self.config["game"].strip()
+                and self.config["goal"].strip(), "Invalid profile")
+        self.pool = self.config.get("workers", 8)
+        self.timeout = self.config.get("timeout", 600)
+        require(1 <= self.pool <= 32 and 1 <= self.timeout <= 7200, "Invalid workers or timeout")
+        self.checks = self.config["checks"]
+        for key, check in self.checks.items():
+            argv = check["argv"]
+            require(isinstance(argv, list) and argv and all(isinstance(s, str) for s in argv)
+                    and isinstance(check["pass"], str) and check["pass"].strip()
+                    and 1 <= check.get("timeout", 300) <= 7200, f"Invalid check {key}")
+        self.tasks = json.loads(roadmap)
+        validate(self.tasks, self.checks, self.root)
+        self.items = {t["id"]: t for t in self.tasks}
+
+    def initialize(self):
+        self.local.mkdir(mode=0o700, exist_ok=True)
+        ignore = self.base / ".gitignore"
+        require(not ignore.is_symlink(), "Invalid ignore file")
+        if not ignore.exists() or "/local/" not in ignore.read_text().splitlines():
+            with ignore.open("a") as out:
+                out.write("\n/local/\n")
+        with self.connect(create=True) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE IF NOT EXISTS jobs(
+                  id TEXT PRIMARY KEY, status TEXT, attempt INTEGER DEFAULT 0,
+                  failures INTEGER DEFAULT 0, note TEXT DEFAULT '', retry REAL DEFAULT 0,
+                  tokens INTEGER DEFAULT 0, model TEXT DEFAULT '', evidence TEXT DEFAULT '');
+                CREATE TABLE IF NOT EXISTS events(
+                  seq INTEGER PRIMARY KEY, at REAL, task TEXT, status TEXT, note TEXT);
+            """)
+            old = meta(db, "version")
+            if old == self.version:
+                return
+            require(not old or meta(db, "phase") in ("ready", "complete", "blocked", "paused"),
+                    "Pause and reconcile the existing run before changing the plan")
+            require(not (self.local / "integration.json").exists(), "Unresolved integration")
+            db.execute("DELETE FROM jobs")
+            db.executemany("INSERT INTO jobs(id,status) VALUES (?, 'pending')", [(k,) for k in self.items])
+            put(db, "version", self.version)
+            event(db, "", "ready", "Profile validated. All cases require verification.")
+
+    def connect(self, create=False, readonly=False):
+        if not create:
+            require(self.db.is_file(), "Missing run state. Initialize and verify the project first.")
+        db = sqlite3.connect(self.db.as_uri() + ("?mode=ro" if readonly else ""), uri=True,
+                             timeout=10)
+        db.row_factory = sqlite3.Row
+        if not readonly:
+            db.execute("PRAGMA journal_mode=WAL")
+        if not create:
+            require(meta(db, "version") == self.version, "Plan changed. Run $port-init to reconcile.")
+        return db
+
+
+def meta(db, key):
+    row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else ""
+
+
+def put(db, key, value):
+    db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, value))
+
+
+def event(db, task, status, note):
+    message = str(note)[:1200]
+    db.execute("INSERT INTO events(at, task, status, note) VALUES (?,?,?,?)",
+               (time.time(), task, status, message))
+    if task:
+        db.execute("UPDATE jobs SET status=?, note=? WHERE id=?", (status, message, task))
+    else:
+        put(db, "phase", status)
+
+
+def snapshot(project, db):
+    rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM jobs")}
+    events = [dict(r) for r in db.execute("SELECT * FROM events ORDER BY seq DESC LIMIT 40")]
+    return {"game": project.config["game"], "goal": project.config["goal"],
+            "phase": meta(db, "phase"), "dashboard": meta(db, "dashboard"),
+            "tasks": [dict(t, **{k: v for k, v in rows[t["id"]].items() if k != "id"})
+                      for t in project.tasks], "events": events}
