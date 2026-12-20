@@ -173,3 +173,80 @@ pass = "ONE PASS"
         self.assertEqual(conflicts, [])
         self.assertEqual(max(sizes), 2)
         self.assertEqual(meta(self.db, "phase"), "blocked")
+
+    def baseline(self, entries):
+        self.p.local.mkdir(exist_ok=True)
+        (self.p.local / "baseline.json").write_text(json.dumps(entries))
+        (self.root / "evidence.txt").write_text("Recorded exactly one step\n")
+        (self.root / "counter.txt").write_text("1")
+        tasks = [case("a"), case("b", needs=["a"])]
+        (self.base / "roadmap.json").write_text(json.dumps(tasks, indent=2))
+        self.p = Project(self.root)
+        self.p.initialize()
+
+    def receipt(self):
+        return {"inputs": ["test.py"], "proofs": {"counter": {
+            "kind": "replay", "source": "evidence.txt", "quote": "Recorded exactly one step"}}}
+
+    def test_import_skips_dispatch_but_keeps_final_check(self):
+        self.baseline({"a": self.receipt(), "b": self.receipt()})
+        self.assertEqual([t["status"] for t in self.state()["tasks"]], ["verified", "verified"])
+        self.assertFalse((self.p.local / "runs").exists())
+        self.p.initialize()
+        asyncio.run(execute(self.p, self.db, "start"))
+        self.assertEqual(self.state()["phase"], "complete")
+        self.assertTrue(all(t["attempt"] == 0 for t in self.state()["tasks"]))
+        self.assertEqual(len(list((self.p.local / "runs").glob("*/*.log"))), 1)
+
+    def test_incomplete_or_wrong_evidence_is_pending(self):
+        receipt = self.receipt()
+        receipt["proofs"]["counter"]["quote"] = "Unproven"
+        self.baseline({"a": receipt, "b": self.receipt()})
+        a, b = self.state()["tasks"]
+        self.assertEqual([a["status"], b["status"]], ["pending", "pending"])
+        self.assertIn("Missing evidence", a["note"])
+        self.assertIn("prerequisite", b["note"])
+
+    def test_no_import_from_checkbox_or_missing_proof(self):
+        self.baseline({"a": True, "b": {"inputs": [], "proofs": {}}})
+        self.assertTrue(all(t["status"] == "pending" for t in self.state()["tasks"]))
+
+    def test_changed_inputs_reopen_before_launch(self):
+        self.baseline({"a": self.receipt(), "b": self.receipt()})
+        (self.root / "test.py").write_text("print('ONE PASS')\n")
+        asyncio.run(execute(self.p, self.db, "start"))
+        self.assertEqual([t["attempt"] for t in self.state()["tasks"]], [1, 1])
+
+    def test_edited_criterion_reopens_only_affected_cases(self):
+        self.baseline({"a": self.receipt(), "b": self.receipt()})
+        self.p.tasks[1]["accept"] = "One extra requirement"
+        (self.base / "roadmap.json").write_text(json.dumps(self.p.tasks))
+        self.p = Project(self.root)
+        self.p.initialize()
+        a, b = self.state()["tasks"]
+        self.assertEqual([a["status"], b["status"]], ["verified", "pending"])
+
+    def test_import_cannot_hide_regression(self):
+        async def missing(*args):
+            return {"outcome": "blocked", "summary": "Mismatch", "edits": []}
+        self.baseline({"a": self.receipt()})
+        (self.root / "counter.txt").write_text("0")
+        asyncio.run(execute(self.p, self.db, "start", missing))
+        self.assertEqual(self.state()["phase"], "blocked")
+        a, b = self.state()["tasks"]
+        self.assertEqual([a["status"], b["status"]], ["blocked", "pending"])
+
+    def test_missing_proof_file_reopens_imports(self):
+        self.baseline({"a": self.receipt(), "b": self.receipt()})
+        (self.root / "evidence.txt").rename(self.root / "moved.txt")
+        self.p.initialize()
+        self.assertEqual([t["status"] for t in self.state()["tasks"]], ["pending", "pending"])
+
+    def test_unrelated_plan_extension_keeps_reviewed_baseline(self):
+        self.baseline({"a": self.receipt(), "b": self.receipt()})
+        self.p.tasks.append(case("c", needs=["b"]))
+        (self.base / "roadmap.json").write_text(json.dumps(self.p.tasks))
+        self.p = Project(self.root)
+        self.p.initialize()
+        self.assertEqual([t["status"] for t in self.state()["tasks"]],
+                         ["verified", "verified", "pending"])

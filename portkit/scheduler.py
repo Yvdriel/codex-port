@@ -4,6 +4,7 @@ import json
 import time
 from uuid import uuid4
 
+from .baseline import migrate
 from .integration import apply, atomic, check, hashes, reconcile
 from .project import Project, event, meta, require
 from .worker import run_worker
@@ -37,6 +38,7 @@ class Scheduler:
         require(not self.p.stop.exists(), "STOP exists. Explicitly resume when ready.")
         reconcile(self.p)
         with self.db:
+            migrate(self.p, self.db)
             if mode == "resume":
                 self.db.execute("""UPDATE jobs SET status='pending', failures=0, retry=0
                                    WHERE status IN ('blocked','retry')""")

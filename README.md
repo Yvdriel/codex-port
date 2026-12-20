@@ -63,10 +63,12 @@ A foreground run stays attached. A background run uses a detached local process.
 
 [Project format and examples](skills/port-init/format.md) describe `.port/profile.toml` and `.port/roadmap.json`. Review both before the first run. Commit them only if appropriate for your game. Keep local installations, private paths, captures and saves outside public history.
 
-1. The scheduler dispatches ready cases in roadmap order, respecting dependencies, the configured worker limit and exclusive file ownership. Every case starts with a local check. A passing case costs no model turn.
+For an existing game, setup can [import reviewed evidence](skills/port-init/format.md#existing-projects) by stable task ID. The optional local baseline stays out of Git. The reviewer establishes whether each result covers the current case. The scheduler checks its excerpt, fingerprints the files and reopens stale imports. It never uses browser selections as evidence.
+
+1. The scheduler dispatches ready cases in roadmap order, respecting dependencies, the configured worker limit and exclusive file ownership. Every pending case starts with a local check. A passing case costs no model turn.
 2. On failure, a fresh read-only Codex thread proposes exact text replacements. The scheduler checks file ownership and original hashes, saves the previous contents, applies the change, then reruns the case. Checks and writes are serialized.
 3. Independent cases continue while a failed attempt waits. The default worker timeout is 600 seconds. Repeated failures escalate to a lead model on the third attempt. A third ordinary failure or an explicit blocker parks that case. Recognized quota errors retry with increasing delays up to an hour.
-4. Once all cases pass, the scheduler reruns every referenced check on the integrated checkout. A regression reopens the case and its dependents. Completion covers the declared acceptance cases only. Extend the plan with `$port-init` if it misses behavior. A changed plan requires fresh verification.
+4. Once all cases pass, the scheduler reruns every referenced check on the integrated checkout. A regression reopens the case and its dependents. Completion covers the declared acceptance cases only. Extend the plan with `$port-init` if it misses behavior. A changed plan retains matching baseline evidence and requeues the other cases.
 
 The default concurrency is eight, configurable from one to 32. Start small. An optional `[models]` table maps `focus`, `build` and `lead` to Codex model IDs. Defaults are GPT-6 Luna, GPT-6.2 Sol and GPT-6.3 Astra. Missing catalog entries fall back to the catalog default. Availability depends on your account. The worker requests early compaction at 48,000 tokens and stores results outside the model context.
 

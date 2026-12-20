@@ -100,6 +100,8 @@ class Project:
                         f"Check program must remain outside editable scope: {name}")
 
     def initialize(self):
+        from .baseline import migrate
+
         self.local.mkdir(mode=0o700, exist_ok=True)
         ignore = self.base / ".gitignore"
         require(not ignore.is_symlink(), "Invalid ignore file")
@@ -118,6 +120,8 @@ class Project:
             """)
             old = meta(db, "version")
             if old == self.version:
+                if meta(db, "phase") == "ready":
+                    migrate(self, db)
                 return
             require(not old or meta(db, "phase") in ("ready", "complete", "blocked", "paused"),
                     "Pause and reconcile the existing run before changing the plan")
@@ -125,7 +129,8 @@ class Project:
             db.execute("DELETE FROM jobs")
             db.executemany("INSERT INTO jobs(id,status) VALUES (?, 'pending')", [(k,) for k in self.items])
             put(db, "version", self.version)
-            event(db, "", "ready", "Profile validated. All cases require verification.")
+            count = migrate(self, db, setup=True)
+            event(db, "", "ready", f"Imported {count} of {len(self.tasks)} verified cases.")
 
     def connect(self, create=False, readonly=False):
         if not create:

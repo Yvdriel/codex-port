@@ -103,7 +103,9 @@ def main():
         p.local.mkdir(mode=0o700, exist_ok=True)
         with lock(p):
             p.initialize()
-        print(f"Validated roadmap for {p.config['game']} ({len(p.tasks)} tasks)")
+        with closing(p.connect(readonly=True)) as db:
+            count = db.execute("SELECT COUNT(*) FROM jobs WHERE status='verified'").fetchone()[0]
+        print(f"{p.config['game']}: {count}/{len(p.tasks)} cases verified")
         return
     with closing(p.connect(readonly=command == "status")) as db:
         if command == "status":
