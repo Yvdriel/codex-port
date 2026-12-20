@@ -323,6 +323,65 @@ unavailable_exit=77
             with self.assertRaises(ValueError):
                 validate_plan(self.p, self.task, proposal)
 
+    def test_planner_failure_during_another_tasks_trial(self):
+        from portkit.integration import apply, hashes, reconcile
+        from portkit.scheduler import Scheduler
+
+        async def run(failure):
+            planning, writing = asyncio.Event(), asyncio.Event()
+
+            async def worker(p, task, failures, last, folder, report):
+                self.assertEqual(task["assignment"], "plan")
+                planning.set()
+                await writing.wait()
+                if failure:
+                    raise RuntimeError("planner disconnected")
+                return plan(test="")
+
+            scheduler = Scheduler(self.p, self.db, worker)
+            scheduler.start("resume")
+            row = self.db.execute("SELECT * FROM jobs WHERE id='demo'").fetchone()
+            attempt = asyncio.create_task(scheduler.attempt(self.task, row))
+            await planning.wait()
+            async with scheduler.writing():
+                folder = self.p.local / "runs" / "other"
+                folder.mkdir(exist_ok=True)
+                result = dict(outcome="proposed", edits=[dict(path="other", old="", new="test")])
+                apply(self.p, dict(files=["other"]), hashes(self.p, ["other"]), result, folder, trial=True)
+                writing.set()
+                try:
+                    await attempt
+                    self.assertTrue((self.p.local / "integration.json").exists())
+                    self.assertEqual((self.root / "other").read_text(), "test")
+                finally:
+                    reconcile(self.p)
+            status = snapshot(self.p, self.db)
+            self.assertEqual(status["phase"], "running")
+            self.assertEqual(status["tasks"][0]["status"], "retry" if failure else "evidence")
+
+        for failure in (True, False):
+            with self.subTest(disconnected=failure):
+                asyncio.run(asyncio.wait_for(run(failure), 5))
+
+    def test_partial_write_still_stops_scheduler(self):
+        from unittest.mock import patch
+        from portkit.scheduler import UnfinishedIntegration
+
+        def interrupted(*args):
+            (self.p.local / "integration.json").write_text("{}")
+            raise PermissionError("write interrupted")
+
+        (self.root / "count").write_text("0")
+        with patch("portkit.scheduler.apply", interrupted):
+            with self.assertRaisesRegex(UnfinishedIntegration, "Unfinished integration"):
+                self.simulate([plan(), verdict("repair"), dict(outcome="proposed", edits=[])])
+        self.assertEqual(snapshot(self.p, self.db)["phase"], "blocked")
+
+    def test_plan_correction_requires_executable_steps(self):
+        result = self.simulate([plan(test=""), plan(), verdict()])
+        self.assertEqual(result["phase"], "complete")
+        self.assertEqual(self.calls, ["plan", "plan", "review"])
+
     def test_reviewer_reopens_weak_fixture(self):
         result = self.simulate([plan(), verdict("revise"), plan(test="better"), verdict()])
         self.assertEqual(result["phase"], "complete")

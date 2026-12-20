@@ -87,6 +87,4 @@ async def build(s, task):
         await integrate(s, task, folder, before, result)
         finish("Offline checks passed. Awaiting verification. " + result["summary"], True)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, TimeoutError, EvidenceUnavailable) as exc:
-        if (s.p.local / "integration.json").exists() and not s.serial.locked():
-            raise
         finish(f"Implementation deferred: {exc or type(exc).__name__}")

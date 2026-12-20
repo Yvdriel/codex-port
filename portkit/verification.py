@@ -22,7 +22,8 @@ ROLES = {
 Split the case into the smallest independent experiments. Reuse named checks, then write a
 focused offline regression in the configured format only where needed. Each step must name
 the exact fields it measures. Document independent expectations, inputs and negative cases
-in goal. Include only relevant authorized reference checks. Never infer native behavior from
+in goal. Every step needs an allowed check or a nonempty offline test. Put unmeasurable
+work only in blocker. Never infer native behavior from
 the port, invent observations, or supply commands. A known mismatch is not a passing test.
 If some coverage is impossible, still supply useful partial steps. Give the precise missing
 measurement or permission in blocker, empty only for a complete plan. Follow the project guide.
@@ -290,7 +291,14 @@ async def consult(s, task, req, folder):
             if data["round"] == 1 and not task.get("external_evidence"):
                 raise Request("plan", missing=answer["blocker"] or note)
             raise EvidenceUnavailable(answer["blocker"] or note)
-        validate_plan(p, task, answer)
+        try:
+            validate_plan(p, task, answer)
+        except (ValueError, KeyError, TypeError) as exc:
+            data.update(round=data.get("round", 0) + 1, note=f"Invalid evidence plan: {exc}")
+            save(p, db, key, data)
+            if data["round"] == 1:
+                raise Request("plan", missing=data["note"]) from exc
+            raise EvidenceUnavailable(data["note"]) from exc
         if data.get("plan", {}).get("steps") == answer["steps"] and data["plan"]["blocker"] == answer["blocker"]:
             raise EvidenceUnavailable(summary or "Repeated unchanged evidence plan")
         data.update(plan=answer, round=data.get("round", 0) + 1, approved="", repair=0)

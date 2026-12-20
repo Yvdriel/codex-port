@@ -12,6 +12,10 @@ from .project import Project, event, meta, put, require
 from .worker import run_worker
 
 
+class UnfinishedIntegration(Exception):
+    """Only the exclusive writer can leave an unresolved integration."""
+
+
 class Scheduler:
     def __init__(self, project, db, worker=run_worker, build_check=None):
         self.build_check = build_check
@@ -90,7 +94,16 @@ class Scheduler:
             for _ in range(self.p.pool):
                 await stack.enter_async_context(self.readers)
             self.guard()
-            yield
+            # A journal is normal while another task is smoke-testing an edit.
+            # Only inspect it here, while this task owns the exclusive writer.
+            journal = self.p.local / "integration.json"
+            if journal.exists():
+                raise UnfinishedIntegration("Unfinished integration before write. Inspect integration.json")
+            try:
+                yield
+            finally:
+                if journal.exists():
+                    raise UnfinishedIntegration("Unfinished integration. Inspect integration.json")
 
     async def run_check(self, key, folder, **kwargs):
         async with self.lanes[lease_name(self.p, key)]:
@@ -225,10 +238,10 @@ class Scheduler:
             self.record(key, "evidence", exc)
         except (PermissionError, FileNotFoundError) as exc:
             self.fail(key, exc, permanent=True)
+        except UnfinishedIntegration:
+            raise
         except Exception as exc:
             self.guard()
-            if (self.p.local / "integration.json").exists():
-                raise
             self.fail(key, exc)
 
     async def final(self):
