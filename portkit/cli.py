@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from .project import Project, event, find_root, meta, put, require, snapshot
+from .project import Project, event, find_root, meta, require, snapshot
 from .scheduler import execute
 from .web import serve
 
@@ -30,13 +30,14 @@ def lock(project):
 
 def watch(project, db, mode, handle):
     count = 0
+    child_env = dict(os.environ, PORT_LOCK_FD=str(handle.fileno()))
     pulse = project.local / "heartbeat"
     with serve(project, db) as url:
         print(url, flush=True)
         while not project.stop.exists():
             pulse.touch()
             child = subprocess.Popen([sys.executable, str(ENTRY), "_schedule", mode],
-                                     cwd=project.root, pass_fds=(handle.fileno(),))
+                                     cwd=project.root, env=child_env, pass_fds=(handle.fileno(),))
             while child.poll() is None:
                 if time.time() - pulse.stat().st_mtime > 60:
                     child.kill()
@@ -91,16 +92,18 @@ def main():
     args = parser.parse_args()
     command = args.command
     root = Path.cwd() if command == "init" else find_root(Path.cwd())
+    if command == "pause":
+        stop = root / ".port/local/STOP"
+        require(stop.parent.resolve() == stop.parent and not stop.is_symlink(), "Invalid state path")
+        stop.touch()
+        print("Pause requested")
+        return
     p = Project(root)
     if command == "init":
         p.local.mkdir(mode=0o700, exist_ok=True)
         with lock(p):
             p.initialize()
         print(f"Validated {len(p.tasks)} cases for {p.config['game']}")
-        return
-    if command == "pause":
-        p.stop.touch()
-        print("Pause requested")
         return
     with closing(p.connect(readonly=command == "status")) as db:
         if command == "status":
@@ -114,6 +117,10 @@ def main():
                 except KeyboardInterrupt:
                     pass
         elif command == "_schedule":
+            fd = int(os.environ.pop("PORT_LOCK_FD", "-1"))
+            require(fd >= 0 and os.path.samestat(os.fstat(fd), (p.local / "lock").stat()),
+                    "Scheduler requires a supervisor")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             asyncio.run(execute(p, db, args.mode))
         else:
             launch(p, db, command, args.background)

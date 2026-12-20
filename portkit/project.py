@@ -1,4 +1,5 @@
 """Project boundaries, roadmap validation and durable run state."""
+from contextlib import closing
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -93,6 +94,10 @@ class Project:
         self.tasks = json.loads(roadmap)
         validate(self.tasks, self.checks, self.root)
         self.items = {t["id"]: t for t in self.tasks}
+        for item in self.tasks:
+            for name in item["files"]:
+                require(not any(name in check["argv"] for check in self.checks.values()),
+                        f"Check program must remain outside editable scope: {name}")
 
     def initialize(self):
         self.local.mkdir(mode=0o700, exist_ok=True)
@@ -101,7 +106,7 @@ class Project:
         if not ignore.exists() or "/local/" not in ignore.read_text().splitlines():
             with ignore.open("a") as out:
                 out.write("\n/local/\n")
-        with self.connect(create=True) as db:
+        with closing(self.connect(create=True)) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
                 CREATE TABLE IF NOT EXISTS jobs(
@@ -130,8 +135,9 @@ class Project:
         db.row_factory = sqlite3.Row
         if not readonly:
             db.execute("PRAGMA journal_mode=WAL")
-        if not create:
-            require(meta(db, "version") == self.version, "Plan changed. Run $port-init to reconcile.")
+        if not create and meta(db, "version") != self.version:
+            db.close()
+            raise ValueError("Plan changed. Run $port-init to reconcile.")
         return db
 
 
