@@ -63,6 +63,16 @@ def apply(project, task, before, result, folder):
 
 
 def reconcile(project):
+    lease = project.local / "check.json"
+    if lease.exists():
+        info = json.loads(lease.read_text())
+        require("pid" in info, "Interrupted check launch. Reconcile check.json before resume.")
+        try:
+            os.killpg(info["pid"], 0)
+        except ProcessLookupError:
+            lease.unlink()
+        else:
+            raise ValueError("An earlier check is still running. Wait for it before resuming.")
     journal = project.local / "integration.json"
     if journal.exists():
         data = json.loads(journal.read_text())
@@ -76,14 +86,20 @@ def reconcile(project):
 async def check(project, key, folder):
     spec = project.checks[key]
     log = folder / (digest(key.encode())[:16] + ".log")
+    lease = project.local / "check.json"
+    require(not lease.exists(), "Outstanding check. Reconcile before continuing.")
     with log.open("xb") as out:
-        proc = await asyncio.create_subprocess_exec(*spec["argv"], cwd=project.root,
-            stdout=out, stderr=out, stdin=asyncio.subprocess.DEVNULL, start_new_session=True)
+        atomic(lease, json.dumps({"check": key}).encode())
+        proc = None
         try:
+            proc = await asyncio.create_subprocess_exec(*spec["argv"], cwd=project.root,
+                stdout=out, stderr=out, stdin=asyncio.subprocess.DEVNULL, start_new_session=True)
+            atomic(lease, json.dumps({"check": key, "pid": proc.pid}).encode())
             await asyncio.wait_for(proc.wait(), spec.get("timeout", 300))
         finally:
-            if proc.returncode is None:
+            if proc is not None and proc.returncode is None:
                 await stop_process(proc)
+            lease.unlink()
     with log.open(errors="replace") as stream:
         matched = any(spec["pass"] in line for line in stream)
     if proc.returncode or not matched:

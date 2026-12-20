@@ -12,13 +12,20 @@ from .worker import run_worker
 class Scheduler:
     def __init__(self, project, db, worker=run_worker):
         self.p, self.db, self.worker = project, db, worker
+        self.inputs = self.timestamps()
         self.serial = asyncio.Lock()
         self.active = {}
+
+    def timestamps(self):
+        return tuple((s.st_mtime_ns, s.st_size, s.st_ino)
+                     for s in ((self.p.base / f).stat() for f in ("profile.toml", "roadmap.json")))
 
     def guard(self):
         if self.p.stop.exists():
             raise asyncio.CancelledError
-        require(Project(self.p.root).version == self.p.version, "Plan changed while running")
+        if self.timestamps() != self.inputs:
+            require(Project(self.p.root).version == self.p.version, "Plan changed while running")
+            self.inputs = self.timestamps()
 
     def record(self, key, status, message):
         with self.db:

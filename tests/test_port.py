@@ -141,3 +141,35 @@ pass = "ONE PASS"
         (self.root / "counter.txt").write_text("1")
         subprocess.run([sys.executable, ENTRY, "start"], cwd=self.root, timeout=15, check=True)
         self.assertEqual(self.state()["phase"], "complete")
+
+    def test_outstanding_check_is_not_replayed(self):
+        import os
+        (self.p.local / "check.json").write_text(json.dumps({"pid": os.getpgrp()}))
+        with self.assertRaisesRegex(ValueError, "still running"):
+            reconcile(self.p)
+
+    def test_parallelism_and_ownership(self):
+        cases = [case("first", "a.txt"), case("second", "a.txt"),
+                 case("third", "b.txt"), case("fourth", "c.txt")]
+        (self.base / "roadmap.json").write_text(json.dumps(cases))
+        project = Project(self.root)
+        project.initialize()
+        active = set()
+        sizes = []
+        conflicts = []
+
+        async def sample(p, task, *args):
+            name = task["files"][0]
+            if name in active:
+                conflicts.append(name)
+            active.add(name)
+            sizes.append(len(active))
+            await asyncio.sleep(0.35)
+            active.remove(name)
+            return {"outcome": "blocked", "summary": "Missing reference", "edits": []}
+
+        asyncio.run(execute(project, self.db, "start", sample))
+        self.assertEqual(len(sizes), 4)
+        self.assertEqual(conflicts, [])
+        self.assertEqual(max(sizes), 2)
+        self.assertEqual(meta(self.db, "phase"), "blocked")

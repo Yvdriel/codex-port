@@ -44,7 +44,7 @@ def watch(project, db, mode, handle):
                     child.wait()
                     break
                 time.sleep(1)
-            if child.returncode == 0 or project.stop.exists() or meta(db, "phase") == "blocked":
+            if child.returncode == 0 or project.stop.exists() or meta(db, "phase") in ("complete", "blocked"):
                 break
             count += 1
             if count > 3:
@@ -103,7 +103,7 @@ def main():
         p.local.mkdir(mode=0o700, exist_ok=True)
         with lock(p):
             p.initialize()
-        print(f"Validated {len(p.tasks)} cases for {p.config['game']}")
+        print(f"Validated roadmap for {p.config['game']} ({len(p.tasks)} tasks)")
         return
     with closing(p.connect(readonly=command == "status")) as db:
         if command == "status":
