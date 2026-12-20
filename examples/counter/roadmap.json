@@ -1,0 +1,12 @@
+[
+  {
+    "id": "sim.step",
+    "milestone": "Playable counter",
+    "goal": "Advance by exactly one",
+    "accept": "Starting at zero, one step produces one",
+    "needs": [],
+    "files": ["counter.txt"],
+    "checks": ["step"],
+    "role": "focus"
+  }
+]

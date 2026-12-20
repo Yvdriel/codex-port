@@ -1,0 +1,12 @@
+---
+name: port-start
+description: Start a validated Codex Port project and its live dashboard after an explicit request to begin work. Excludes setup, status and recovery.
+---
+
+# Launch the roadmap
+
+Use the installed launcher `~/.agents/skills/port-start/run` from the game directory. Keep the current working directory.
+
+Find the nearest initialized project within the repository. Read its instructions, profile, roadmap and only the handover sections needed for current boundaries. Check prior supervisors, external stop markers and ownership conflicts. Inspect the check commands and their effects. The local scheduler executes them outside the Codex worker sandbox. Run only trusted, authorized projects and checks. Do not change project permissions, bypass a pause or start a competing queue.
+
+Run `~/.agents/skills/port-start/run start --background` once. Report the returned dashboard URL and verify the phase with `~/.agents/skills/port-start/run status`. The process owns the whole plan after dispatch. Distinguish launch from verified completion. If background processes are unavailable, explain the constraint. Do not loop in chat or start additional agents.

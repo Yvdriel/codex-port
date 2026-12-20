@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+dir=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
+exec "$dir/../../bin/port" "$@"

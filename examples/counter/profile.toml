@@ -1,0 +1,8 @@
+schema = 1
+game = "Counter"
+goal = "A counter advances once per step"
+workers = 2
+[checks.step]
+argv = ["python3", "check.py"]
+pass = "PASS counter step"
+timeout = 30
