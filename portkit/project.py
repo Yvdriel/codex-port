@@ -83,6 +83,12 @@ class Project:
         require(self.config["schema"] == 1 and self.config["game"].strip()
                 and self.config["goal"].strip(), "Invalid profile")
         self.pool = self.config.get("workers", 8)
+        # Capacity belongs to this machine. It must not invalidate saved proofs.
+        capacity = self.local / "workers"
+        require(not capacity.is_symlink(), "Invalid worker override")
+        if capacity.exists():
+            require(capacity.is_file(), "Expected a worker count in .port/local/workers")
+            self.pool = int(capacity.read_text().strip())
         self.timeout = self.config.get("timeout", 600)
         require(1 <= self.pool <= 32 and 1 <= self.timeout <= 7200, "Invalid workers or timeout")
         self.checks = self.config["checks"]
@@ -185,6 +191,6 @@ def snapshot(project, db):
                 approved=bool(data.get("approved")), actions=data.get("actions", []),
                 steps=[step["goal"] for step in data.get("plan", {}).get("steps", [])])
     return {"game": project.config["game"], "goal": project.config["goal"],
-            "phase": meta(db, "phase"), "dashboard": meta(db, "dashboard"),
+            "phase": meta(db, "phase"), "dashboard": meta(db, "dashboard"), "workers": project.pool,
             "tasks": [dict(t, **{k: v for k, v in rows[t["id"]].items() if k != "id"})
                       for t in project.tasks], "events": events}

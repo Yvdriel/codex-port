@@ -240,6 +240,24 @@ print("PASS")
         with self.assertRaisesRegex(ValueError, "still running"):
             reconcile(self.p)
 
+    def test_local_worker_limit_preserves_queue(self):
+        with self.db:
+            event(self.db, "a", "verified", "Already passed")
+        path = self.p.local / "workers"
+        path.write_text("32\n")
+        updated = Project(self.root)
+        self.assertEqual(updated.version, self.p.version)
+        self.assertEqual(updated.pool, 32)
+        status = snapshot(updated, self.db)
+        self.assertEqual(status["workers"], 32)
+        self.assertEqual(status["tasks"][0]["status"], "verified")
+        for value in ("0", "33", "invalid"):
+            path.write_text(value)
+            with self.assertRaises(ValueError):
+                Project(self.root)
+        path.unlink()
+        self.assertEqual(Project(self.root).pool, 2)
+
     def test_outstanding_check_is_not_replayed(self):
         import os
         (self.p.local / "check.json").write_text(json.dumps({"pid": os.getpgrp()}))
