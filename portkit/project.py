@@ -97,6 +97,8 @@ class Project:
         self.tasks = json.loads(roadmap)
         validate(self.tasks, self.checks, self.root)
         self.items = {t["id"]: t for t in self.tasks}
+        from .verification import validate as validate_verification
+        validate_verification(self)
         for item in self.tasks:
             for name in item["files"]:
                 require(not any(name in check["argv"] for check in self.checks.values()),
@@ -171,6 +173,14 @@ def event(db, task, status, note):
 def snapshot(project, db):
     rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM jobs")}
     events = [dict(r) for r in db.execute("SELECT * FROM events ORDER BY seq DESC LIMIT 40")]
+    prefix = f"verify:{project.version}:"
+    for name, value in db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",)):
+        task = rows.get(name[len(prefix):])
+        if task is not None:
+            data = json.loads(value)
+            task["verification"] = dict(round=data.get("round", 0), report=data.get("report", ""),
+                approved=bool(data.get("approved")), actions=data.get("actions", []),
+                steps=[step["goal"] for step in data.get("plan", {}).get("steps", [])])
     return {"game": project.config["game"], "goal": project.config["goal"],
             "phase": meta(db, "phase"), "dashboard": meta(db, "dashboard"),
             "tasks": [dict(t, **{k: v for k, v in rows[t["id"]].items() if k != "id"})

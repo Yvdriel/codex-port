@@ -67,10 +67,16 @@ For an existing game, setup can [import reviewed evidence](skills/port-init/form
 
 1. The scheduler dispatches ready cases in roadmap order, respecting dependencies, the configured worker limit and exclusive file ownership. Every pending case starts with a local check. A passing case costs no model turn.
 2. On an actionable failure, a fresh read-only Codex thread proposes exact text replacements. The scheduler checks file ownership and original hashes, saves the previous contents, applies the change, then reruns the case. Checks and writes are serialized.
-3. Missing inputs can return a configured `unavailable_exit` to park a case as `evidence` until explicit resume. Verification-only failures block without calling a model. Independent cases continue while a failed attempt waits. The default worker timeout is 600 seconds. Repeated failures escalate to a lead model on the third attempt. A third ordinary failure or an explicit blocker parks that case. Recognized quota errors retry with increasing delays up to an hour.
+3. Missing inputs can return a configured `unavailable_exit` to park a case as `evidence` until explicit resume. Verification-only failures block without calling a model. Independent cases continue while a failed attempt waits. The default worker timeout is 600 seconds. Repeated failures escalate to a lead model on the third attempt. In a verification-enabled project, a lead gets one chance to split a stalled implementation into smaller repairs after an explicit blocker or three ordinary failures. Otherwise the case parks. Recognized quota errors retry with increasing delays up to an hour.
 4. Once all cases pass, the scheduler reruns every referenced check on the integrated checkout. A regression reopens the case and its dependents. Completion covers the declared acceptance cases only. Extend the plan with `$port-init` if it misses behavior. A changed plan retains matching baseline evidence and requeues the other cases.
 
 The default concurrency is eight, configurable from one to 32. Start small. An optional `[models]` table maps `focus`, `build` and `lead` to Codex model IDs. Defaults are GPT-6 Luna, GPT-6.2 Sol and GPT-6.3 Astra. Missing catalog entries fall back to the catalog default. Availability depends on your account. The worker requests early compaction at 48,000 tokens and stores results outside the model context.
+
+### Independent verification
+
+[Automatic evidence](skills/port-init/format.md#automatic-evidence) is optional. When an original receipt is missing, a read-only test author selects trusted controls or proposes private experiments for a project-specific runner. A different thread reviews measurements against every required field. The integrator retains exclusive write access and runs the final checks. Native observations require paired comparisons. Missing permissions or unavailable measurements stay open.
+
+The dashboard displays planning, checking and review activity alongside the original roadmap. Expand a case for experiment goals, repair steps and its latest report. An optional lookahead prepares upcoming tests in idle worker slots.
 
 ### Safety and recovery
 

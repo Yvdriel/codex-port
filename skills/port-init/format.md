@@ -42,6 +42,96 @@ List actionable checks before evidence gates. An optional `unavailable_exit = 77
 
 Use explicit positive assertions for every claim. Include equivalence across representative inputs, preserve known good behavior and separately check observable input effects. A smoke test cannot establish full parity. The database and evidence under `.port/local/` stay private.
 
+## Automatic evidence
+
+Opt in per task. Keep the existing proof check last. The scheduler tries every
+required command first. If the last one explicitly signals a missing receipt,
+the verification planner can assemble a reproducible alternative. Invalid
+measurements and failed prerequisites cannot be skipped.
+
+In the profile, configure an offline proof reader and trusted checks. Only
+include reference commands the owner authorized. Keep the default lookahead
+of zero unless checking the proof file early is safe.
+
+```toml
+[verification]
+controls = ["counter_boundary"]
+references = ["original_counter"]
+lookahead = 1
+
+[checks.receipt]
+argv = ["python3", "receipt.py"]
+pass = "REVIEWED"
+unavailable_exit = 77
+
+[checks.counter_boundary]
+argv = ["python3", "boundary.py"]
+pass = "BOUNDARY MATCHED"
+
+[checks.original_counter]
+argv = ["python3", "paired_counter.py"]
+pass = "TWO RUNS MATCHED"
+```
+
+Add the following fields to one roadmap item. Retain all earlier checks.
+
+```json
+{
+  "checks": ["counter_boundary", "receipt"],
+  "evidence_gate": "receipt",
+  "missing_marker": "No signed receipt for counter",
+  "references": ["original_counter"],
+  "comparison": {"kind": "native", "fields": ["value", "wraparound"]}
+}
+```
+
+Each gate belongs to one case. A configured missing marker must appear in
+the error when the unavailable exit is returned. Keep stale or damaged
+inputs distinct from a missing receipt. Set `external_evidence` to an
+explanation when the original signoff remains mandatory, as for publication.
+
+The planner can select earlier controls on the task, shared offline controls,
+and references listed by both the project and task. Each experiment identifies
+the fields it measures. The integrator runs checks serially and saves each
+result. A separate read-only reviewer cites every field before acceptance
+and distinguishes a broken experiment from a real discrepancy. A native
+field requires a repeated original comparison in its step. Use `interaction`
+for observable interactions and `audit` for measurable inventory or quality
+requirements. Neither can replace native measurements.
+
+### Project-specific experiments
+
+Optionally add `guide = "tools/verification.md"` and `runner = "experiment"`
+to `[verification]`. Supply a dedicated `[checks.experiment]` with a fixed argv,
+positive marker and timeout. The guide describes the supported experiment
+format, fixtures and observations. The command receives `CODEX_PORT_SPEC`,
+an absolute path to a private JSON file with `id`, `goal`, `fields`, `checks`
+and `test`. The latter is a proposed test body or declarative recipe.
+Prefer data-only experiments. Treat every value as untrusted. Do not execute
+model-selected shell commands. Any executable test needs a project-provided
+isolation boundary for both compilation and execution, with no unsandboxed
+fallback. Never permit a test author to modify the original verifier.
+
+If the adapter itself verifies independent paired observations, set
+`paired_marker` to a separate literal line emitted only after matching the
+original input, both reference runs and current measurements. Filter
+untrusted output so it cannot produce that marker. Leave this option unset
+for ordinary tests.
+
+The scheduler stores plans, repairs and review references in the local
+database under the plan version. Inspect the report and experiment logs in
+`.port/local/runs/`. A failed review can request a revised plan. Planning is
+bounded to three rounds. An empty first plan gets a lead assessment. On an
+implementation blocker or three ordinary failures, one lead can split the
+repair into smaller steps within the original ownership. Repeated blockers
+stay visible until resume. Quota handling is separate. Up to eight idle slots
+can prepare direct successors when lookahead is enabled. Prerequisites still
+gate experiments and implementation. Projects can store immutable pairs in
+`.port/local/references/<check>/<input-digest>/` with a `hashes.json` manifest.
+If a new pair arrives, one idle-queue pass revisits unresolved native plans.
+The manifest alone never counts as proof. The integrated pass reruns measurements
+and reopens invalidated reviews before completion.
+
 ## Existing projects
 
 Treat the project's official completed IDs as candidates. Resolve each to the original acceptance criteria, complete checks, source revision or matching working files, and reliable test output or a verified evidence report. Inspect any later regressions. Use the existing repository's project rules when deciding what proves a case.

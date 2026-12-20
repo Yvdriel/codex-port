@@ -87,17 +87,21 @@ class EvidenceUnavailable(Exception):
     """The check cannot compare this case until a reference is available."""
 
 
-async def check(project, key, folder):
+async def check(project, key, folder, *, spec_path=None):
     spec = project.checks[key]
     log = folder / (digest(key.encode())[:16] + ".log")
     lease = project.local / "check.json"
     require(not lease.exists(), "Outstanding check. Reconcile before continuing.")
+    env = {**os.environ, "CODEX_PORT_CHECK": key}
+    env.pop("CODEX_PORT_SPEC", None)
+    if spec_path is not None:
+        env["CODEX_PORT_SPEC"] = str(spec_path)
     with log.open("xb") as out:
         atomic(lease, json.dumps({"check": key}).encode())
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(*spec["argv"], cwd=project.root,
-                env={**os.environ, "CODEX_PORT_CHECK": key},
+                env=env,
                 stdout=out, stderr=out, stdin=asyncio.subprocess.DEVNULL, start_new_session=True)
             atomic(lease, json.dumps({"check": key, "pid": proc.pid}).encode())
             await asyncio.wait_for(proc.wait(), spec.get("timeout", 300))
@@ -116,3 +120,4 @@ async def check(project, key, folder):
             raise EvidenceUnavailable(f"{key} needs evidence ({relative}). {tail}")
         raise ValueError(f"{key} exit={proc.returncode}, expected {spec['pass']!r}. "
                          f"Read {relative} for the first discrepancy. {tail}")
+    return log

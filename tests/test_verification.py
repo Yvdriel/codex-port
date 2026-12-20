@@ -1,0 +1,250 @@
+"""Offline scheduler tests. Never call Codex, a game or an external reference."""
+import asyncio
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from portkit.project import Project, snapshot
+from portkit.scheduler import execute
+from portkit.verification import state, validate_plan
+
+
+def plan(checks=(), test="one", fields=("value",), blocker=""):
+    return dict(summary="Read current counter", blocker=blocker, steps=[
+        dict(goal="Counter advances", fields=list(fields), checks=list(checks), test=test)])
+
+
+def verdict(value="accept"):
+    return dict(verdict=value, summary="Independent measurement", coverage=[
+        dict(field="value", evidence="counter output in experiment log")])
+
+
+class VerificationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.base = self.root / ".port"
+        self.base.mkdir()
+        (self.root / "count").write_text("1")
+        (self.root / "run.py").write_text("""
+import json, os, sys
+from pathlib import Path
+key = os.environ["CODEX_PORT_CHECK"]
+if key == 'proof':
+    if Path('manual').exists():
+        print('SIGNED')
+        sys.exit(0)
+    print("missing")
+    sys.exit(77)
+if key == 'original':
+    assert 'CODEX_PORT_SPEC' not in os.environ
+    print('PAIRED')
+else:
+    spec = json.loads(Path(os.environ["CODEX_PORT_SPEC"]).read_text())
+    assert spec['id']=='demo' and spec['test'] in ['one','better']
+    path=Path('runs')
+    path.write_text((path.read_text() if path.exists() else '')+'x')
+    if Path("count").read_text()=='1' and not (Path("late").exists() and len(path.read_text())>=3):
+        print('PASS')
+    else:
+        sys.exit('counter failed')
+""")
+        (self.base / "profile.toml").write_text(f"""
+schema=1
+game="Trial"
+goal="Count"
+[verification]
+runner="experiment"
+references=["original"]
+[checks.experiment]
+argv=[{json.dumps(sys.executable)},"run.py"]
+pass="PASS"
+[checks.original]
+argv=[{json.dumps(sys.executable)},"run.py"]
+pass="PAIRED"
+[checks.proof]
+argv=[{json.dumps(sys.executable)},"run.py"]
+pass="SIGNED"
+unavailable_exit=77
+""")
+        self.task = dict(id="demo", goal="Count", milestone="one", accept="Counter reaches one",
+                         needs=[], files=["count"], checks=["proof"], evidence_gate="proof",
+                         comparison=dict(fields=["value"], kind="interaction"))
+        self.calls = []
+        self.load()
+
+    def load(self):
+        (self.base / "roadmap.json").write_text(json.dumps([self.task]))
+        self.p = Project(self.root)
+        self.p.initialize()
+        self.db = self.p.connect()
+        self.addCleanup(self.db.close)
+
+    def simulate(self, answers, mode="start"):
+        calls = self.calls
+
+        async def worker(p, task, failures, last, folder, report):
+            role = task.get("assignment", "implementation")
+            calls.append(role)
+            report(tokens=11, model="stand-in")
+            if role != "implementation":
+                self.assertEqual(task["files"], [])
+            if not answers:
+                raise PermissionError("Unexpected call")
+            return answers.pop(0)
+        asyncio.run(asyncio.wait_for(execute(self.p, self.db, mode, worker), 20))
+        self.assertFalse(answers)
+        return snapshot(self.p, self.db)
+
+    def test_read_only_stdio_roles(self):
+        from functools import partial
+        from portkit.worker import run_worker
+        cmd = [sys.executable, str(Path(__file__).with_name("fake.py"))]
+        asyncio.run(execute(self.p, self.db, "start", partial(run_worker, command=cmd)))
+        result = snapshot(self.p, self.db)
+        self.assertEqual(result["phase"], "complete")
+        self.assertEqual(result["tasks"][0]["status"], "verified")
+        self.assertEqual(result["tasks"][0]["tokens"], 84)
+        self.assertTrue(list((self.p.local / "runs").glob("*/demo/receipt.json")))
+
+    def test_detached_launch_preserves_completed_case(self):
+        import os
+        import subprocess
+        import time
+
+        fake = Path(__file__).with_name("fake.py").resolve()
+        codex = self.root / "codex"
+        codex.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{fake}"\n')
+        codex.chmod(0o700)
+        launch = fake.parents[1] / "skills/port-start/run"
+        env = {**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}"}
+        subprocess.run([launch, "start", "--background"], cwd=self.root, env=env,
+                       check=True, timeout=15, capture_output=True)
+        for _ in range(120):
+            result = snapshot(self.p, self.db)
+            if result["phase"] in ("complete", "blocked") and not result["dashboard"]:
+                break
+            time.sleep(0.1)
+        self.assertEqual(result["phase"], "complete")
+        self.assertEqual(result["tasks"][0]["status"], "verified")
+        self.assertEqual(result["tasks"][0]["model"], "fake")
+        self.assertTrue(result["tasks"][0]["verification"]["approved"])
+
+    def test_nonmissing_gate_error_stays_blocked(self):
+        self.task["missing_marker"] = "not in output"
+        self.load()
+        state = self.simulate([])
+        self.assertEqual(state["tasks"][0]["status"], "evidence")
+        self.assertEqual(self.calls, [])
+
+    def test_escalate_missing_author_once(self):
+        empty = dict(summary="Need trace", steps=[], blocker="Missing input")
+        result = self.simulate([empty, empty])
+        self.assertEqual(self.calls, ["plan", "plan"])
+        self.assertEqual(result["tasks"][0]["status"], "evidence")
+
+    def test_no_automatic_release_signoff(self):
+        self.task["external_evidence"] = "Needs external signoff"
+        self.load()
+        result = self.simulate([plan()])
+        self.assertEqual(result["phase"], "blocked")
+        self.assertIn("external signoff", result["tasks"][0]["note"])
+
+    def test_prepares_successor_without_verifying_early(self):
+        profile = self.base / "profile.toml"
+        profile.write_text(profile.read_text().replace("[verification]", "[verification]\nlookahead=1")
+                           + '\n[checks.prior]\nargv=[' + json.dumps(sys.executable)
+                           + ',"-c","import sys;sys.exit(1)"]\npass="PRIOR"\n')
+        predecessor = dict(id="prior", goal="prior", milestone="one", accept="prior",
+                           needs=[], files=[], checks=["prior"])
+        self.task["needs"] = ["prior"]
+        (self.base / "roadmap.json").write_text(json.dumps([predecessor, self.task]))
+        self.p = Project(self.root)
+        self.p.initialize()
+        result = self.simulate([plan()])
+        self.assertEqual(result["phase"], "blocked")
+        self.assertEqual(result["tasks"][1]["status"], "pending")
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_new_pairs_reopen_missing_native_plan_once(self):
+        from portkit.scheduler import Scheduler
+        from portkit.verification import reconsider, save
+        self.task["comparison"]["kind"] = "native"
+        self.load()
+        scheduler = Scheduler(self.p, self.db)
+        save(self.p, self.db, "demo", {"inventory": [], "round": 2})
+        rows = {"demo": {"status": "evidence"}}
+        self.assertFalse(reconsider(scheduler, rows, set()))
+        directory = self.p.local / "references/load/new"
+        directory.mkdir(parents=True)
+        (directory / "hashes.json").write_text("{}")
+        self.assertTrue(reconsider(scheduler, rows, set()))
+        self.assertFalse(reconsider(scheduler, rows, set()))
+        self.assertEqual(snapshot(self.p, self.db)["tasks"][0]["status"], "pending")
+
+    def test_existing_proof_skips_all_models(self):
+        (self.root / "manual").touch()
+        self.assertEqual(self.simulate([])["phase"], "complete")
+        self.assertEqual(self.calls, [])
+
+    def test_test_first_repair_review_and_final(self):
+        (self.root / "count").write_text("0")
+        fix = dict(outcome="proposed", summary="Increment", edits=[dict(path="count", old="0", new="1")])
+        result = self.simulate([plan(), verdict("repair"), fix, verdict()])
+        self.assertEqual(result["phase"], "complete")
+        self.assertEqual(self.calls, ["plan", "review", "implementation", "review"])
+        self.assertEqual(result["tasks"][0]["tokens"], 44)
+        self.assertTrue(result["tasks"][0]["verification"]["approved"])
+        self.assertGreaterEqual(len((self.root / "runs").read_text()), 4)
+        self.assertTrue((self.root / state(self.p, self.db, "demo")["report"]).is_file())
+
+    def test_partial_coverage_cannot_close_a_case(self):
+        self.task["comparison"]["fields"].append("time")
+        self.load()
+        result = self.simulate([plan(), plan()])
+        self.assertEqual(result["phase"], "blocked")
+        self.assertIn("time", result["tasks"][0]["note"])
+        self.assertEqual(self.calls, ["plan", "plan"])
+
+    def test_native_requires_named_reference_and_approval(self):
+        self.task.update(references=["original"], comparison=dict(kind="native", fields=["value"]))
+        self.load()
+        result = self.simulate([plan(), plan(["original"]), verdict()])
+        self.assertEqual(self.calls, ["plan", "plan", "review"])
+        self.assertEqual(result["phase"], "complete")
+
+    def test_reject_untrusted_or_empty_steps(self):
+        for proposal in (plan(["original"]), plan(["proof"]), plan(["experiment"]),
+                         plan(["run shell"]), plan(test=""), plan(fields=["wrong"])):
+            with self.assertRaises(ValueError):
+                validate_plan(self.p, self.task, proposal)
+
+    def test_reviewer_reopens_weak_fixture(self):
+        result = self.simulate([plan(), verdict("revise"), plan(test="better"), verdict()])
+        self.assertEqual(result["phase"], "complete")
+        self.assertEqual(self.calls, ["plan", "review", "plan", "review"])
+
+    def test_resume_reuses_plan(self):
+        result = self.simulate([plan(), verdict("blocked")])
+        self.assertEqual(result["tasks"][0]["status"], "evidence")
+        result = self.simulate([verdict()], "resume")
+        self.assertEqual(self.calls, ["plan", "review", "review"])
+        self.assertEqual(result["phase"], "complete")
+
+    def test_final_regression_reopens_case(self):
+        (self.root / "late").touch()
+        result = self.simulate([plan(), verdict(), verdict("blocked")])
+        self.assertEqual(result["phase"], "blocked")
+        self.assertEqual(result["tasks"][0]["status"], "evidence")
+
+    def test_one_replan_when_implementation_is_blocked(self):
+        (self.root / "count").write_text("0")
+        blocked = dict(outcome="blocked", summary="Complex repair", edits=[])
+        result = self.simulate([plan(), verdict("repair"), blocked,
+                                dict(summary="Split", actions=["Adjust increment", "Check value"]), blocked])
+        self.assertEqual(self.calls, ["plan", "review", "implementation", "triage", "implementation"])
+        self.assertEqual(result["tasks"][0]["status"], "blocked")
+        self.assertEqual(result["tasks"][0]["verification"]["actions"][0], "Adjust increment")

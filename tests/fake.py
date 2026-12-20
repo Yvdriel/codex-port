@@ -27,6 +27,13 @@ for line in sys.stdin:
         send(method="thread/tokenUsage/updated", params={"tokenUsage": {"total": {"totalTokens": 42}}})
         answer = {"outcome": "proposed", "summary": "Change the counter",
                   "edits": [{"path": "counter.txt", "old": "0", "new": "1"}]}
+        fields = params["outputSchema"]["properties"]
+        if "steps" in fields:
+            answer = dict(summary="Counter", blocker="", steps=[
+                dict(goal="One", test="one", fields=["value"], checks=[])])
+        elif "verdict" in fields:
+            answer = dict(summary="Measured", verdict="accept", coverage=[
+                dict(field="value", evidence="experiment recorded one")])
         send(method="item/completed", params={"item": {"type": "agentMessage", "text": json.dumps(answer)}})
         send(method="turn/completed", params={"turn": {"id": "A", "status": "completed"}})
         continue

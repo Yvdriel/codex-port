@@ -4,9 +4,10 @@ import json
 import time
 from uuid import uuid4
 
+from . import verification as v
 from .baseline import migrate
 from .integration import EvidenceUnavailable, apply, atomic, check, hashes, reconcile
-from .project import Project, event, meta, require
+from .project import Project, event, meta, put, require
 from .worker import run_worker
 
 
@@ -16,6 +17,9 @@ class Scheduler:
         self.inputs = self.timestamps()
         self.serial = asyncio.Lock()
         self.active = {}
+        self.preparing = set()
+        self.prepared = set()
+        self.gates = {t["evidence_gate"]: t for t in project.tasks if "evidence_gate" in t}
 
     def timestamps(self):
         return tuple((s.st_mtime_ns, s.st_size, s.st_ino)
@@ -40,9 +44,20 @@ class Scheduler:
         with self.db:
             migrate(self.p, self.db)
             if mode == "resume":
+                paused = self.db.execute("""SELECT id FROM jobs
+                                            WHERE status IN ('blocked','retry','evidence','replan')""")
+                for key, in paused.fetchall():
+                    data = v.state(self.p, self.db, key)
+                    if data:
+                        data.pop("actions", None)
+                        data.pop("reconsidered", None)
+                        data["round"] = 0
+                        if data.get("plan", {}).get("blocker"):
+                            data.pop("plan")
+                        put(self.db, v.state_key(self.p, key), json.dumps(data))
                 self.db.execute("""UPDATE jobs SET status='pending', failures=0, retry=0
-                                   WHERE status IN ('blocked','retry','evidence')""")
-            for row in self.db.execute("SELECT id FROM jobs WHERE status IN ('working','checking')").fetchall():
+                                   WHERE status IN ('blocked','retry','evidence','replan')""")
+            for row in self.db.execute("SELECT id FROM jobs WHERE status IN ('working','checking','planning','reviewing')").fetchall():
                 event(self.db, row[0], "pending", "Recovered incomplete attempt. Recheck first.")
             event(self.db, "", "running", mode)
 
@@ -52,18 +67,60 @@ class Scheduler:
         with self.db:
             self.db.execute("UPDATE jobs SET failures=failures+1 WHERE id=?", (key,))
             n = self.db.execute("SELECT failures FROM jobs WHERE id=?", (key,)).fetchone()[0]
-            if permanent or (n >= 3 and not quota):
+            if not permanent and n >= 3 and not quota and self.p.config.get("verification") \
+                    and self.p.items[key]["files"] and not v.state(self.p, self.db, key).get("actions"):
+                event(self.db, key, "replan", note)
+            elif permanent or (n >= 3 and not quota):
                 event(self.db, key, "blocked", note)
             else:
                 delay = min(3600, (60 if quota else 2) * 2 ** min(n - 1, 6))
                 self.db.execute("UPDATE jobs SET retry=? WHERE id=?", (time.time() + delay, key))
                 event(self.db, key, "retry", note)
 
+    async def control(self, key, folder):
+        try:
+            await check(self.p, key, folder)
+        except EvidenceUnavailable as exc:
+            if key not in self.gates:
+                raise
+            await v.evaluate(self, self.gates[key], folder, exc)
+
     async def verify(self, task, folder):
         folder.mkdir(parents=True, exist_ok=False)
         for key in task["checks"]:
             self.guard()
-            await check(self.p, key, folder)
+            await self.control(key, folder)
+
+    async def investigate(self, task, folder, request):
+        while True:
+            try:
+                await v.consult(self, task, request, folder)
+                return
+            except v.Request as followup:
+                request = followup
+
+    async def prepare(self, task):
+        """Use idle slots to prepare direct successors. Never launch their experiments early."""
+        key = task["id"]
+        folder = self.p.local / "runs" / uuid4().hex
+        folder.mkdir(parents=True)
+        try:
+            async with self.serial:
+                self.guard()
+                await check(self.p, task["evidence_gate"], folder)
+        except EvidenceUnavailable as exc:
+            if task.get("missing_marker", "") in str(exc):
+                try:
+                    await self.investigate(task, folder, v.Request("plan", missing=str(exc)))
+                except EvidenceUnavailable as gap:
+                    self.record(key, "pending", f"Reassess after prerequisite: {gap}")
+                    return
+                except (ValueError, KeyError, TypeError, RuntimeError, OSError, TimeoutError) as error:
+                    self.fail(key, error, permanent=isinstance(error, PermissionError))
+                    return
+        except (ValueError, OSError, TimeoutError):
+            pass  # The normal attempt owns the verdict.
+        self.record(key, "pending", "Prepared. Awaiting verified prerequisites.")
 
     async def attempt(self, task, row):
         key = task["id"]
@@ -89,37 +146,69 @@ class Scheduler:
                     used = max(used, data["tokens"])
 
         try:
-            async with self.serial:
+            if row["status"] == "replan":
+                request = v.Request("triage", failure=row["note"], previous_attempt=row["evidence"])
                 try:
-                    await self.verify(task, folder / "precheck")
-                except ValueError as exc:
-                    discrepancy = str(exc)
-                else:
-                    self.record(key, "verified", "Existing behavior passed all checks")
+                    await self.investigate(task, folder, request)
+                except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError) as exc:
+                    self.fail(key, exc, permanent=True)
                     return
+                with self.db:
+                    self.db.execute("UPDATE jobs SET failures=0, retry=0 WHERE id=?", (key,))
+            number = 0
+            while True:
+                try:
+                    async with self.serial:
+                        self.guard()
+                        await self.verify(task, folder / ("precheck" if not number else f"recheck-{number}"))
+                except v.Request as request:
+                    number += 1
+                    await self.investigate(task, folder, request)
+                    continue
+                except ValueError as exc:
+                    self.guard()
+                    discrepancy = str(exc)
+                    break
+                self.guard()
+                self.record(key, "verified", "All required checks passed")
+                return
             if not task["files"]:
                 self.fail(key, discrepancy, permanent=True)
                 return
             before = hashes(self.p, task["files"])
             self.record(key, "working", discrepancy)
             prior = (row["note"] + "\n" + discrepancy)[-1800:]
+            data = v.state(self.p, self.db, key)
+            brief = task
+            if data.get("actions"):
+                brief = dict(task, repair_steps=data["actions"], role="lead")
+            if data.get("repair"):
+                prior = f"Independent assessment: {data['note']}\n{prior}"
             async with asyncio.timeout(self.p.timeout):
-                result = await self.worker(self.p, task, row["failures"], prior, folder, report)
+                result = await self.worker(self.p, brief, row["failures"], prior, folder, report)
             atomic(folder / "result.json", json.dumps(result).encode())
             if result["outcome"] == "blocked":
-                self.fail(key, result["summary"], permanent=True)
+                if self.p.config.get("verification") and not data.get("actions"):
+                    self.record(key, "replan", result["summary"])
+                else:
+                    self.fail(key, result["summary"], permanent=True)
                 return
             async with self.serial:
                 self.guard()
                 apply(self.p, task, before, result, folder)
                 self.record(key, "checking", result["summary"])
                 await self.verify(task, folder / "checks")
+                self.guard()
                 self.record(key, "verified", result["summary"])
+        except v.Request:
+            # A change unlocked another stage. Recheck outside the writer lease.
+            self.record(key, "pending", "Implementation changed. Reassess coverage.")
         except EvidenceUnavailable as exc:
             self.record(key, "evidence", exc)
         except (PermissionError, FileNotFoundError) as exc:
             self.fail(key, exc, permanent=True)
         except Exception as exc:
+            self.guard()
             if (self.p.local / "integration.json").exists():
                 raise
             self.fail(key, exc)
@@ -134,11 +223,13 @@ class Scheduler:
         for key in keys:
             self.guard()
             try:
-                await check(self.p, key, folder)
+                await self.control(key, folder)
             except Exception as exc:
                 failed = {k for k, t in self.p.items.items() if key in t["checks"]}
                 for k in failed:
-                    if isinstance(exc, EvidenceUnavailable):
+                    if isinstance(exc, v.Request):
+                        self.record(k, "pending", "Review integrated results again")
+                    elif isinstance(exc, EvidenceUnavailable):
                         self.record(k, "evidence", exc)
                     else:
                         self.fail(k, exc)
@@ -153,6 +244,8 @@ class Scheduler:
                 return False
         self.guard()
         require(hashes(self.p, files) == before, "Files changed during final checks")
+        require(not self.db.execute("SELECT 1 FROM jobs WHERE status!='verified' LIMIT 1").fetchone(),
+                "An integrated case is still open")
         self.record("", "complete", f"All checks passed. Evidence in runs/{folder.name}")
         return True
 
@@ -163,6 +256,7 @@ class Scheduler:
                 for key, future in list(self.active.items()):
                     if future.done():
                         del self.active[key]
+                        self.preparing.discard(key)
                         future.result()
                 rows = {r["id"]: r for r in self.db.execute("SELECT * FROM jobs")}
                 done = {k for k, row in rows.items() if row["status"] == "verified"}
@@ -172,12 +266,13 @@ class Scheduler:
                     continue
                 claimed = {f.casefold() for k in self.active for f in self.p.items[k]["files"]}
                 waiting = False
-                for item in self.p.tasks:
+                # Drain ordinary work first. Replan stalled cases before declaring the queue blocked.
+                for item in sorted(self.p.tasks, key=lambda t: rows[t["id"]]["status"] == "replan"):
                     if len(self.active) >= self.p.pool:
                         break
                     key = item["id"]
                     row = rows[key]
-                    if key in self.active or row["status"] not in ("pending", "retry"):
+                    if key in self.active or row["status"] not in ("pending", "retry", "replan"):
                         continue
                     if not done.issuperset(item["needs"]):
                         continue
@@ -189,11 +284,27 @@ class Scheduler:
                         continue
                     claimed.update(names)
                     self.active[key] = asyncio.create_task(self.attempt(item, row))
+                ahead = self.p.config.get("verification", {}).get("lookahead", 0)
+                if ahead and self.active:
+                    upcoming = set(self.active) - self.preparing
+                    for item in self.p.tasks:
+                        if len(self.active) >= self.p.pool or len(self.preparing) >= ahead:
+                            break
+                        key = item["id"]
+                        needs = set(item["needs"]) - done
+                        if (item.get("evidence_gate") and key not in self.active
+                                and rows[key]["status"] == "pending" and needs and needs <= upcoming
+                                and key not in self.prepared and not v.state(self.p, self.db, key)):
+                            self.prepared.add(key)
+                            self.preparing.add(key)
+                            self.active[key] = asyncio.create_task(self.prepare(item))
                 if self.active:
                     await asyncio.wait(self.active.values(), timeout=0.5,
                                        return_when=asyncio.FIRST_COMPLETED)
                 elif waiting:
                     await asyncio.sleep(0.5)
+                elif v.reconsider(self, rows, done):
+                    continue
                 else:
                     self.record("", "blocked", "No runnable case. Inspect missing evidence and blocked prerequisites.")
                     return

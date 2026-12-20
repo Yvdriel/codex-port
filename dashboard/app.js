@@ -15,6 +15,7 @@ function render(data) {
   byId("progress").value = count("verified");
   byId("stats").textContent = [
     count("verified") + " / " + tasks.length + " verified",
+    count("planning") + " planning", count("reviewing") + " reviewing",
     count("working") + " working", count("checking") + " checking",
     count("evidence") + " need evidence", count("blocked") + " blocked", count("retry") + " retrying",
     tokens.toLocaleString() + " reported tokens"
@@ -37,6 +38,12 @@ function render(data) {
     card.append(title, tag("p", task.accept), tag("code", task.id + " · attempt " + task.attempt +
       " · " + (task.model || "local") + " · " + task.tokens + " tokens"));
     if (task.needs.length) card.append(tag("p", "Requires " + task.needs.join(", ")));
+    if (task.verification) {
+      const v = task.verification;
+      card.append(tag("p", "Evidence plan " + v.round + (v.approved ? " · reviewed" : "")));
+      for (const step of [...v.steps, ...v.actions]) card.append(tag("p", step));
+      card.append(tag("code", v.report));
+    }
     card.append(tag("p", task.note), tag("code", task.evidence));
     groups.get(task.milestone).append(card);
   }
