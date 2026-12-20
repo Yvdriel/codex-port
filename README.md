@@ -1,0 +1,90 @@
+# Codex Port
+
+Plan and verify a game port from a local checkout. Codex Port gives each game its own roadmap, resumable queue and live dashboard. Install the Codex skills once and run them from any initialized game directory.
+
+**Early release.** Use a trusted, backed-up checkout. The scheduler writes source files and runs your checks locally. A long run can consume significant Codex usage. The project includes a tiny counter example and no game data.
+
+## Install
+
+Use macOS or Linux, Python 3.11 or later and a signed-in [Codex CLI](https://learn.chatgpt.com/docs/app-server) with App Server support. The runtime uses the Python standard library. The installer links the skills into `~/.agents/skills` and refuses to replace other installations.
+
+```sh
+git clone https://github.com/Yvdriel/codex-port.git
+cd codex-port
+./install.sh
+```
+
+Keep this checkout in place. Start a new Codex session in the game project.
+
+| Command | Effect |
+| --- | --- |
+| `$port-init` | Inspect the local project and create a validated plan. Stop after setup. |
+| `$port-start` | In a fresh session, launch the scheduler and get the dashboard URL. |
+| `$port-status` | Read progress, evidence and blockers without dispatching work. |
+| `$port-resume` | Reconcile interrupted attempts and reopen blocked work after an explicit resume. |
+
+The skills resolve the tooling from the installation and the project from the current directory. Lookup stops at the nearest Git root. Setup runs from the project root.
+
+## Try it without model usage
+
+From the tooling checkout, run this sample unchanged. Its checks already pass, so the scheduler never needs a Codex turn.
+
+```sh
+port="$PWD/bin/port"
+example=$(mktemp -d)
+mkdir "$example/.port"
+cp examples/counter/profile.toml examples/counter/roadmap.json "$example/.port/"
+cp examples/counter/check.py examples/counter/counter.txt "$example/"
+cd "$example"
+"$port" init
+"$port" start
+"$port" status
+"$port" dashboard
+```
+
+Open the printed loopback address. Stop the standalone dashboard with Ctrl+C. Each checkout gets its own database and a dynamically allocated port. A running supervisor serves its dashboard until it exits. Use the standalone command after a run ends.
+
+## Operation
+
+The same CLI is available at `~/.agents/skills/port-start/run`. For example, from a game checkout:
+
+```sh
+port="$HOME/.agents/skills/port-start/run"
+"$port" start --background
+"$port" status
+"$port" pause
+# After the run has paused and you intend to continue
+"$port" resume --background
+```
+
+A foreground run stays attached. A background run uses a detached local process. The dashboard reads current state and listens for event notifications. The local database, attempt folders and supervisor log stay in `.port/local/`. Keep this directory private. Check logs and backup files may contain sensitive project material.
+
+### Plan and verification
+
+[Project format and examples](skills/port-init/format.md) describe `.port/profile.toml` and `.port/roadmap.json`. Review both before the first run. Commit them only if appropriate for your game. Keep local installations, private paths, captures and saves outside public history.
+
+1. The scheduler dispatches ready cases in roadmap order, respecting dependencies, the configured worker limit and exclusive file ownership. Every case starts with a local check. A passing case costs no model turn.
+2. On failure, a fresh read-only Codex thread proposes exact text replacements. The scheduler checks file ownership and original hashes, saves the previous contents, applies the change, then reruns the case. Checks and writes are serialized.
+3. Independent cases continue while a failed attempt waits. The default worker timeout is 600 seconds. Repeated failures escalate to a lead model on the third attempt. A third ordinary failure or an explicit blocker parks that case. Recognized quota errors retry with increasing delays up to an hour.
+4. Once all cases pass, the scheduler reruns every referenced check on the integrated checkout. A regression reopens the case and its dependents. Completion covers the declared acceptance cases only. Extend the plan with `$port-init` if it misses behavior. A changed plan requires fresh verification.
+
+The default concurrency is eight, configurable from one to 32. Start small. An optional `[models]` table maps `focus`, `build` and `lead` to Codex model IDs. Defaults are GPT-6 Luna, GPT-6.2 Sol and GPT-6.3 Astra. Missing catalog entries fall back to the catalog default. Availability depends on your account. The worker requests early compaction at 48,000 tokens and stores results outside the model context.
+
+### Safety and recovery
+
+- **Checks execute as your local user, outside the worker sandbox.** A check can execute code proposed by a model. Review the project, check programs and edit scopes. Use a disposable environment without secrets for untrusted code. Avoid destructive commands, network actions and live game launches in the unattended queue.
+- Use only authorized local materials. Respect project instructions and include only code or data you can redistribute. This tool never commits, pushes or publishes a game's files.
+- Keep acceptance programs independent of worker-editable files. A check must exit zero and print its configured literal marker. Choose a marker produced only by a real successful assertion. Use unique, repeatable checks. A successful smoke test establishes only its own scope.
+- Applied edits remain in the checkout even after a failed check. Review the diff before committing. Interrupted writes leave an integration journal. Mixed edits require manual reconciliation with the saved originals. Avoid editing the same files during a run.
+- The watchdog monitors the scheduler heartbeat. It retries an unexpected scheduler exit up to three times. It cannot recover its own termination, a powered-off machine or a missing credential. Use status and explicit resume after an interruption. If a check was interrupted, confirm its process has stopped before reconciling its lease.
+- There is no guarantee of uninterrupted service. A paused or blocked run is incomplete. Keep the saved database and resolve any reported blocker before resuming.
+
+## Test
+
+```sh
+python3.11 -m unittest discover -s tests -v
+```
+
+Use your installed Python 3.11+ interpreter. Tests exercise a fake Codex App Server, temporary game directories and a local dashboard.
+
+[MIT license](LICENSE)
