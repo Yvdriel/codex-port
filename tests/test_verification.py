@@ -99,6 +99,98 @@ unavailable_exit=77
         self.assertFalse(answers)
         return snapshot(self.p, self.db)
 
+    def enable_builds(self, *, blocked=True):
+        self.p.config["verification"]["controls"] = ["smoke"]
+        self.p.checks["smoke"] = {"argv": [sys.executable, "-c",
+            "from pathlib import Path; assert Path('count').read_text() == '1'; print('OK')"],
+            "pass": "OK"}
+        self.p.items["demo"]["missing_marker"] = "missing"
+        if blocked:
+            self.p.checks["capture"] = dict(argv=[sys.executable, "-c", "import sys;sys.exit(77)"],
+                                            unavailable_exit=77, **{"pass": "TRACE"})
+            prior = dict(id="prior", milestone="one", goal="prior", accept="prior", files=[],
+                         checks=["capture"], needs=[])
+            self.p.items["prior"] = prior
+            self.p.tasks.insert(0, prior)
+            self.p.items["demo"]["needs"] = ["prior"]
+            with self.db:
+                self.db.execute("INSERT INTO jobs(id,status) VALUES ('prior','pending')")
+        (self.root / "count").write_text("0")
+
+    def build(self, value, mode="start"):
+        async def change(p, task, failures, last, folder, report):
+            if task.get("build_ahead"):
+                self.calls.append("builder")
+                report(model="trial", tokens=3)
+                return dict(outcome="proposed", summary="Increment",
+                            edits=[dict(path="count", old="0", new=value)])
+            self.calls.append(task["assignment"])
+            return plan() if task["assignment"] == "plan" else verdict()
+        asyncio.run(asyncio.wait_for(execute(self.p, self.db, mode, change, build_check="smoke"), 10))
+        return snapshot(self.p, self.db)
+
+    def test_build_ahead_does_not_skip_prerequisites_or_repeat(self):
+        self.enable_builds()
+        result = self.build("1")
+        prior, demo = result["tasks"]
+        self.assertEqual((prior["status"], demo["status"]), ("evidence", "pending"))
+        self.assertEqual(result["phase"], "blocked")
+        self.assertTrue(demo["implementation"]["applied"])
+        self.assertEqual(demo["tokens"], 3)
+        self.assertEqual((self.root / "count").read_text(), "1")
+        self.build("1", "resume")
+        self.assertEqual(self.calls, ["builder"])
+
+    def test_build_ahead_keeps_full_approval_and_integrated_checks(self):
+        self.enable_builds(blocked=False)
+        result = self.build("1")
+        self.assertEqual(result["phase"], "complete")
+        self.assertEqual(self.calls, ["builder", "plan", "review"])
+        self.assertTrue(result["tasks"][0]["verification"]["approved"])
+        self.assertGreaterEqual(len((self.root / "runs").read_text()), 3)
+
+    def test_failed_build_restores_before_image(self):
+        self.enable_builds()
+        result = self.build("bad")
+        self.assertFalse(result["tasks"][1]["implementation"]["applied"])
+        self.assertIn("smoke exit", result["tasks"][1]["implementation"]["summary"])
+        self.assertEqual((self.root / "count").read_text(), "0")
+        self.assertFalse((self.p.local / "integration.json").exists())
+
+    def test_interrupted_trial_restores_only_owned_changes(self):
+        from portkit.integration import apply, hashes, reconcile
+        folder = self.p.local / "runs" / "test"
+        folder.mkdir(parents=True)
+        scope = ["count", "new"]
+        edits = [dict(path="count", old="1", new="2"), dict(path="new", old="", new="test")]
+        apply(self.p, dict(files=scope), hashes(self.p, scope),
+              dict(outcome="proposed", edits=edits), folder, trial=True)
+        (self.root / "new").write_text("someone else")
+        with self.assertRaisesRegex(ValueError, "Concurrent edit"):
+            reconcile(self.p)
+        self.assertEqual((self.root / "new").read_text(), "someone else")
+        (self.root / "new").write_text("test")
+        reconcile(self.p)
+        self.assertFalse((self.root / "new").exists())
+        self.assertEqual((self.root / "count").read_text(), "1")
+
+    def test_reject_reference_as_build_control(self):
+        with self.assertRaisesRegex(ValueError, "offline control"):
+            asyncio.run(execute(self.p, self.db, "start", build_check="original"))
+
+    def test_build_ahead_skips_existing_proof(self):
+        self.enable_builds(blocked=False)
+        (self.root / "manual").touch()
+        self.assertEqual(self.build("1")["phase"], "complete")
+        self.assertEqual(self.calls, [])
+
+    def test_build_ahead_skips_stale_proof(self):
+        self.enable_builds()
+        self.p.items["demo"]["missing_marker"] = "different"
+        self.build("1")
+        self.assertEqual(self.calls, [])
+        self.assertEqual((self.root / "count").read_text(), "0")
+
     def test_read_only_stdio_roles(self):
         from functools import partial
         from portkit.worker import run_worker
@@ -115,13 +207,20 @@ unavailable_exit=77
         import subprocess
         import time
 
+        profile = self.base / "profile.toml"
+        profile.write_text(profile.read_text().replace("[verification]", '[verification]\ncontrols=["smoke"]')
+                           + '\n[checks.smoke]\nargv=[' + json.dumps(sys.executable)
+                           + ',"-c","print(1)"]\npass="1"\n')
+        self.task.update(missing_marker="missing", files=["counter.txt"])
+        (self.root / "counter.txt").write_text("0")
+        self.load()
         fake = Path(__file__).with_name("fake.py").resolve()
         codex = self.root / "codex"
         codex.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{fake}"\n')
         codex.chmod(0o700)
         launch = fake.parents[1] / "skills/port-start/run"
         env = {**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}"}
-        subprocess.run([launch, "start", "--background"], cwd=self.root, env=env,
+        subprocess.run([launch, "start", "--background", "--build-ahead", "smoke"], cwd=self.root, env=env,
                        check=True, timeout=15, capture_output=True)
         for _ in range(120):
             result = snapshot(self.p, self.db)
@@ -131,6 +230,8 @@ unavailable_exit=77
         self.assertEqual(result["phase"], "complete")
         self.assertEqual(result["tasks"][0]["status"], "verified")
         self.assertEqual(result["tasks"][0]["model"], "fake")
+        self.assertTrue(result["tasks"][0]["implementation"]["applied"])
+        self.assertEqual((self.root / "counter.txt").read_text(), "1")
         self.assertTrue(result["tasks"][0]["verification"]["approved"])
 
     def test_nonmissing_gate_error_stays_blocked(self):

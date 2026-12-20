@@ -28,7 +28,7 @@ def lock(project):
         yield out
 
 
-def watch(project, db, mode, handle):
+def watch(project, db, mode, handle, options):
     count = 0
     child_env = dict(os.environ, PORT_LOCK_FD=str(handle.fileno()))
     pulse = project.local / "heartbeat"
@@ -36,7 +36,7 @@ def watch(project, db, mode, handle):
         print(url, flush=True)
         while not project.stop.exists():
             pulse.touch()
-            child = subprocess.Popen([sys.executable, str(ENTRY), "_schedule", mode],
+            child = subprocess.Popen([sys.executable, str(ENTRY), "_schedule", mode, *options],
                                      cwd=project.root, env=child_env, pass_fds=(handle.fileno(),))
             while child.poll() is None:
                 if time.time() - pulse.stat().st_mtime > 60:
@@ -58,12 +58,12 @@ def watch(project, db, mode, handle):
                 event(db, "", "paused", "Stop requested")
 
 
-def launch(project, db, mode, background):
+def launch(project, db, mode, background, options):
     require(meta(db, "phase") == "ready" or mode == "resume", "Existing run. Use resume.")
     require(not project.stop.exists() or mode == "resume", "Paused. Use resume.")
     if background:
         with (project.local / "supervisor.log").open("ab") as log:
-            proc = subprocess.Popen([sys.executable, str(ENTRY), mode], cwd=project.root,
+            proc = subprocess.Popen([sys.executable, str(ENTRY), mode, *options], cwd=project.root,
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                     start_new_session=True)
         for _ in range(100):
@@ -80,7 +80,7 @@ def launch(project, db, mode, background):
             project.stop.unlink()
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: project.stop.touch())
-        watch(project, db, mode, handle)
+        watch(project, db, mode, handle, options)
 
 
 def main():
@@ -89,8 +89,14 @@ def main():
                                             "_schedule"])
     parser.add_argument("mode", nargs="?", choices=["start", "resume", "recover"])
     parser.add_argument("--background", action="store_true")
+    parser.add_argument("--build-ahead", metavar="OFFLINE_CHECK",
+                        help="Allow independent implementation before final evidence")
     args = parser.parse_args()
     command = args.command
+    options = []
+    if args.build_ahead is not None:
+        require(command in ("start", "resume", "_schedule"), "Use --build-ahead on start or resume")
+        options = ["--build-ahead", args.build_ahead]
     root = Path.cwd() if command == "init" else find_root(Path.cwd())
     if command == "pause":
         stop = root / ".port/local/STOP"
@@ -99,6 +105,9 @@ def main():
         print("Pause requested")
         return
     p = Project(root)
+    if options:
+        require(args.build_ahead in p.config.get("verification", {}).get("controls", []),
+                "Build ahead requires a configured offline control")
     if command == "init":
         p.local.mkdir(mode=0o700, exist_ok=True)
         with lock(p):
@@ -123,6 +132,6 @@ def main():
             require(fd >= 0 and os.path.samestat(os.fstat(fd), (p.local / "lock").stat()),
                     "Scheduler requires a supervisor")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            asyncio.run(execute(p, db, args.mode))
+            asyncio.run(execute(p, db, args.mode, build_check=args.build_ahead))
         else:
-            launch(p, db, command, args.background)
+            launch(p, db, command, args.background, options)

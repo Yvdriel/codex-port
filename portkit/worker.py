@@ -106,6 +106,14 @@ Explain the cause and evidence briefly. On repeated failure try a different hypo
 Fix the first demonstrated discrepancy even if later checks need more evidence.
 Never invent evidence. Return blocked if the current fix lacks evidence, scope or permission.
 """ + json.dumps(brief)
+                if task.get("build_ahead"):
+                    prompt += """
+This is an implementation pass. Final evidence is collected separately. Identify the
+smallest useful missing behavior established by the acceptance criteria and local source,
+fixtures, or saved observations. Implement that slice even when final parity evidence
+is incomplete. Cite the source and remaining gap in the summary. Stay independent of
+unfinished prerequisites. Never guess behavior, create unused placeholders, or change
+checks. If no supported improvement is possible, stop promptly with a precise reason."""
                 schema = RESULT
                 if task.get("assignment"):
                     from .verification import ROLES

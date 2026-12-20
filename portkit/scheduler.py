@@ -5,7 +5,7 @@ import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from uuid import uuid4
 
-from . import verification as v
+from . import implementation, verification as v
 from .baseline import migrate
 from .integration import EvidenceUnavailable, apply, atomic, check, hashes, lease_name, reconcile
 from .project import Project, event, meta, put, require
@@ -13,7 +13,9 @@ from .worker import run_worker
 
 
 class Scheduler:
-    def __init__(self, project, db, worker=run_worker):
+    def __init__(self, project, db, worker=run_worker, build_check=None):
+        self.build_check = build_check
+        self.building = set()
         self.p, self.db, self.worker = project, db, worker
         self.inputs = self.timestamps()
         self.serial = asyncio.Lock()
@@ -273,6 +275,7 @@ class Scheduler:
                     if future.done():
                         del self.active[key]
                         self.preparing.discard(key)
+                        self.building.discard(key)
                         future.result()
                 rows = {r["id"]: r for r in self.db.execute("SELECT * FROM jobs")}
                 done = {k for k, row in rows.items() if row["status"] == "verified"}
@@ -282,13 +285,27 @@ class Scheduler:
                     continue
                 claimed = {f.casefold() for k in self.active for f in self.p.items[k]["files"]}
                 waiting = False
+                # Reserve room for evidence and regular repairs while independent
+                # builders use disjoint scopes. Never relax readiness for acceptance.
+                candidates = implementation.candidates(self, rows, done)
+                early = {t["id"] for t in candidates}
+                for item in candidates:
+                    if len(self.active) >= self.p.pool or len(self.building) >= max(1, self.p.pool * 3 // 4):
+                        break
+                    key = item["id"]
+                    names = {name.casefold() for name in item["files"]}
+                    if key in self.active or claimed & names:
+                        continue
+                    claimed.update(names)
+                    self.building.add(key)
+                    self.active[key] = asyncio.create_task(implementation.build(self, item))
                 # Drain ordinary work first. Replan stalled cases before declaring the queue blocked.
                 for item in sorted(self.p.tasks, key=lambda t: rows[t["id"]]["status"] == "replan"):
                     if len(self.active) >= self.p.pool:
                         break
                     key = item["id"]
                     row = rows[key]
-                    if key in self.active or row["status"] not in ("pending", "retry", "replan"):
+                    if key in self.active or key in early or row["status"] not in ("pending", "retry", "replan"):
                         continue
                     if not done.issuperset(item["needs"]):
                         continue
@@ -301,7 +318,7 @@ class Scheduler:
                     claimed.update(names)
                     self.active[key] = asyncio.create_task(self.attempt(item, row))
                 ahead = self.p.config.get("verification", {}).get("lookahead", 0)
-                if ahead and self.active:
+                if ahead and self.active and not candidates and not self.building:
                     upcoming = set(self.active) - self.preparing
                     for item in self.p.tasks:
                         if len(self.active) >= self.p.pool or len(self.preparing) >= ahead:
@@ -330,8 +347,11 @@ class Scheduler:
             await asyncio.gather(*self.active.values(), return_exceptions=True)
 
 
-async def execute(project, db, mode, worker=run_worker):
-    scheduler = Scheduler(project, db, worker)
+async def execute(project, db, mode, worker=run_worker, *, build_check=None):
+    if build_check is not None:
+        require(build_check in project.config.get("verification", {}).get("controls", []),
+                "Build ahead requires a configured offline control")
+    scheduler = Scheduler(project, db, worker, build_check)
     scheduler.start(mode)
     task = asyncio.create_task(scheduler.loop())
     try:

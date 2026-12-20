@@ -59,6 +59,14 @@ port="$HOME/.agents/skills/port-start/run"
 
 A foreground run stays attached. A background run uses a detached local process. The dashboard reads current state and listens for event notifications. The local database, attempt folders and supervisor log stay in `.port/local/`. Keep this directory private. Check logs and backup files may contain sensitive project material.
 
+### Independent implementation
+
+Add `--build-ahead NAME` to start or resume to use a smoke check from `verification.controls`. Pick a fast offline check that exercises a working build. This mode is opt-in per launch. The supervisor preserves it across scheduler restarts.
+
+When a case has editable files and an explicit missing-proof marker, the scheduler can ask for one independent implementation pass per plan version before prerequisites finish. It skips existing proof, external signoff and invalid receipts. Builders share the normal worker limit and file reservations. They must support edits with local evidence. The integrator tries each proposal against the named smoke check and the case's offline controls, restoring the original files on failure or interruption. A concurrent edit stops recovery for inspection.
+
+The dashboard lists applied changes separately. A case stays pending until its prerequisites and all normal checks pass. Only the integrated acceptance run can finish the project.
+
 ### Plan and verification
 
 [Project format and examples](skills/port-init/format.md) describe `.port/profile.toml` and `.port/roadmap.json`. Review both before the first run. Commit them only if appropriate for your game. Keep local installations, private paths, captures and saves outside public history.
@@ -83,7 +91,7 @@ The dashboard displays planning, checking and review activity alongside the orig
 - **Checks execute as your local user, outside the worker sandbox.** A check can execute code proposed by a model. Review the project, check programs and edit scopes. Use a disposable environment without secrets for untrusted code. Avoid destructive commands and network actions. Live checks require explicit authorization for the named comparisons and isolated, serialized execution by the integrator.
 - Use only authorized local materials. Respect project instructions and include only code or data you can redistribute. This tool never commits, pushes or publishes a game's files.
 - Keep acceptance programs independent of worker-editable files. A check must exit zero and print its configured literal marker. Choose a marker produced only by a real successful assertion. Use unique, repeatable checks. A successful smoke test establishes only its own scope.
-- Applied edits remain in the checkout even after a failed check. Review the diff before committing. Interrupted writes leave an integration journal. Mixed edits require manual reconciliation with the saved originals. Avoid editing the same files during a run.
+- Outside the optional build-ahead pass, applied edits remain in the checkout even after a failed check. Review the diff before committing. Interrupted writes leave an integration journal. Mixed edits require manual reconciliation with the saved originals. Avoid editing the same files during a run.
 - The watchdog monitors the scheduler heartbeat. It retries an unexpected scheduler exit up to three times. It cannot recover its own termination, a powered-off machine or a missing credential. Use status and explicit resume after an interruption. If a check was interrupted, confirm its process has stopped before reconciling its lease.
 - There is no guarantee of uninterrupted service. A paused or blocked run is incomplete. Keep the saved database and resolve any reported blocker before resuming.
 

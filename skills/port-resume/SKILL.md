@@ -11,4 +11,4 @@ Inspect `~/.agents/skills/port-resume/run status`, project instructions, outstan
 
 For automatic evidence, inspect the saved plan and reviewer report for the first blocker. Confirm availability of required inputs and experiment isolation. Preserve the plan, measurements and original acceptance requirements. Respect the same reference permissions as a fresh launch.
 
-Only on explicit resume run `~/.agents/skills/port-resume/run resume --background`. This clears the tool's own pause marker, reopens blocked cases and rechecks the full plan before completion. Return the URL and current phase. Never imply success from a launch alone.
+Only on explicit resume run `~/.agents/skills/port-resume/run resume --background`. When the user or project requests independent implementation, append `--build-ahead NAME` using the project's trusted offline smoke control from `verification.controls`. This clears the tool's own pause marker, reopens blocked cases and rechecks the full plan before completion. Return the URL and current phase. Never imply success from a launch alone.

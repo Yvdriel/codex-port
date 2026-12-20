@@ -27,7 +27,7 @@ def hashes(project, files):
     return result
 
 
-def apply(project, task, before, result, folder):
+def apply(project, task, before, result, folder, *, trial=False):
     require(result["outcome"] == "proposed" and isinstance(result["edits"], list),
             "Expected a proposed change")
     updates = {}
@@ -48,18 +48,50 @@ def apply(project, task, before, result, folder):
     if not updates:
         return
     after = {name: digest(text.encode()) for name, text in updates.items()}
+    if trial:
+        require(any(before[k] != after[k] for k in after), "No implementation change")
     for name in updates:
         if before[name] is not None:
             atomic(folder / "before" / name, target(project.root, name).read_bytes())
     journal = project.local / "integration.json"
     require(not journal.exists(), "Outstanding integration")
     atomic(journal, json.dumps({"before": before, "after": after,
-                                "attempt": str(folder.relative_to(project.local))}).encode())
+                                "trial": trial, "attempt": str(folder.relative_to(project.local))}).encode())
     for name, text in updates.items():
         require(hashes(project, [name])[name] == before[name], f"Concurrent edit: {name}")
         atomic(target(project.root, name), text.encode())
     require(hashes(project, updates) == after, "Concurrent modification")
-    journal.unlink()
+    if not trial:
+        journal.unlink()
+    return after
+
+
+def undo_trial(project, data):
+    """Restore only our own provisional edits. Preserve concurrent changes."""
+    folder = project.local / data["attempt"]
+    require(folder.resolve() == folder and folder.parent == project.local / "runs",
+            "Invalid trial backup directory")
+    current = hashes(project, data["after"])
+    backups = {}
+    for name, actual in current.items():
+        before = data["before"][name]
+        if actual == before:
+            continue
+        require(actual == data["after"][name], f"Concurrent edit during trial: {name}")
+        if before is None:
+            backups[name] = None
+        else:
+            backup = folder / "before" / name
+            require(backup.resolve() == backup, "Indirect backup")
+            backups[name] = backup.read_bytes()
+            require(digest(backups[name]) == before, f"Changed backup: {name}")
+    for name, content in backups.items():
+        require(hashes(project, [name])[name] == current[name], f"Concurrent edit: {name}")
+        path = target(project.root, name)
+        if content is None:
+            path.unlink()
+        else:
+            atomic(path, content)
 
 
 def lease_name(project, key):
@@ -83,6 +115,10 @@ def reconcile(project):
     journal = project.local / "integration.json"
     if journal.exists():
         data = json.loads(journal.read_text())
+        if data.get("trial"):
+            undo_trial(project, data)
+            journal.unlink()
+            return
         current = hashes(project, data["after"])
         require(current == data["after"] or all(value == data["before"][key]
                 for key, value in current.items()),

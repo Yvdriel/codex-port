@@ -173,6 +173,9 @@ def event(db, task, status, note):
 def snapshot(project, db):
     rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM jobs")}
     events = [dict(r) for r in db.execute("SELECT * FROM events ORDER BY seq DESC LIMIT 40")]
+    prefix = f"build:{project.version}:"
+    for name, value in db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",)):
+        rows[name[len(prefix):]]["implementation"] = json.loads(value)
     prefix = f"verify:{project.version}:"
     for name, value in db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",)):
         task = rows.get(name[len(prefix):])

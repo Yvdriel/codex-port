@@ -15,6 +15,7 @@ function render(data) {
   byId("progress").value = count("verified");
   byId("stats").textContent = [
     count("verified") + " / " + tasks.length + " verified",
+    tasks.filter(t => t.implementation?.applied).length + " build-ahead changes applied",
     count("planning") + " planning", count("reviewing") + " reviewing",
     count("working") + " working", count("checking") + " checking",
     count("evidence") + " need evidence", count("blocked") + " blocked", count("retry") + " retrying",
@@ -38,6 +39,9 @@ function render(data) {
     card.append(title, tag("p", task.accept), tag("code", task.id + " · attempt " + task.attempt +
       " · " + (task.model || "local") + " · " + task.tokens + " tokens"));
     if (task.needs.length) card.append(tag("p", "Requires " + task.needs.join(", ")));
+    if (task.implementation) {
+      card.append(tag("p", task.implementation.summary), tag("code", task.implementation.path));
+    }
     if (task.verification) {
       const v = task.verification;
       card.append(tag("p", "Evidence plan " + v.round + (v.approved ? " · reviewed" : "")));
