@@ -36,9 +36,13 @@ timeout = 30
 
 List cases in priority order. IDs use lowercase letters, digits, dots, underscores or hyphens and must start with a letter or digit. Each prerequisite must exist. Use only explicit project-relative, non-hidden regular UTF-8 files. New files are allowed. An empty files list means verification only. Use focus for repetitive work, build for implementation and lead for coupled behavior. Use separate files for independent work. Keep checks, policy files and source assets outside all edit lists.
 
+List extra project-relative inputs in `inputs` on a task or check. Include fixtures, build registration files and data loaded dynamically. The scheduler fingerprints owned paths, command files and statically discoverable local Python imports. An input may be absent until supplied. Inputs confer no edit rights.
+
+During a trial, checks receive `CODEX_PORT_CHANGED_FILES` as a JSON list of changed project paths. Use it to verify that the build includes the proposed files and run relevant behavioral checks. The scheduler clears this variable outside trials.
+
 Each check is an argument array run at the game root. Use no shell interpolation. The process must exit successfully and print the required literal marker on a single line. Avoid commands that can launch a live game unexpectedly. Default to repeatable offline checks. If the owner explicitly authorizes unattended reference measurements, limit the integrator to named commands, use isolated copies and serialize launches. Validate inputs and replay existing captures first. Keep captures private. The scheduler sets `CODEX_PORT_CHECK` to the check name. The lease filename under `.port/local/` is in `CODEX_PORT_LEASE`. Worker processes receive `CODEX_PORT_WORKER=1`. Treat these as routing hints, never authorization.
 
-List actionable checks before evidence gates. An optional `unavailable_exit = 77` on a check reserves that exit code for missing or unreliable inputs. Use an integer from 1 to 125. Print the precise gap. A mismatch against a trusted input must use another nonzero code. Missing evidence parks only that case with status `evidence` until explicit resume. It never counts as a pass. A failed check with no editable files is blocked without model use.
+List actionable checks before evidence gates. An optional `unavailable_exit = 77` on a check reserves that exit code for missing or unreliable inputs. Use an integer from 1 to 125. Print the precise gap. A mismatch against a trusted input must use another nonzero code. Missing evidence parks only that case with status `evidence` until relevant inputs change. It never counts as a pass. A failed check with no editable files is blocked without model use.
 
 Use explicit positive assertions for every claim. Include equivalence across representative inputs, preserve known good behavior and separately check observable input effects. A smoke test cannot establish full parity. The database and evidence under `.port/local/` stay private.
 
@@ -99,6 +103,10 @@ field requires a repeated original comparison in its step. Use `interaction`
 for observable interactions and `audit` for measurable inventory or quality
 requirements. Neither can replace native measurements.
 
+Use at most 12 steps per plan. Group related checks and leave the blocker empty when only the scheduler's own review remains. Keep missing observations and external approval requirements explicit.
+
+An approving reviewer returns one citation per exact field. The one-based step and check must appear in `measurement_logs`. Each citation needs a distinct explanation of the assertion, fixture and result. For structured output, print one line such as `PORT_MEASUREMENT {"value":1}` and cite the marker alone as `measurement`. For a paired native experiment use `PORT_OBSERVATIONS` and the trusted runner's separate paired marker. Alternatively cite an exact `test NAME ... ok` or `Matched N ...` line. A named native check without field-specific measurements covers at most one field. A generic success marker never suffices.
+
 ### Project-specific experiments
 
 Optionally add `guide = "tools/verification.md"` and `runner = "experiment"`
@@ -124,11 +132,11 @@ database under the plan version. Inspect the report and experiment logs in
 bounded to three rounds. An empty first plan gets a lead assessment. On an
 implementation blocker or three ordinary failures, one lead can split the
 repair into smaller steps within the original ownership. Repeated blockers
-stay visible until resume. Quota handling is separate. Up to eight idle slots
+stay visible until relevant inputs change. Quota handling is separate. Up to eight idle slots
 can prepare direct successors when lookahead is enabled. Prerequisites still
 gate experiments and implementation. Projects can store immutable pairs in
 `.port/local/references/<check>/<input-digest>/` with a `hashes.json` manifest.
-If a new pair arrives, one idle-queue pass revisits unresolved native plans.
+The scheduler considers captures from the case's allowed references and prerequisite cases. List additional reusable capture names in the task's `capture_sources` array. This grants no launch permission. A changed relevant manifest can wake an unresolved case.
 The manifest alone never counts as proof. The integrated pass reruns measurements
 and reopens invalidated reviews before completion.
 

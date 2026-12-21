@@ -21,7 +21,7 @@ Keep this checkout in place. Start a new Codex session in the game project.
 | `$port-init` | Inspect the local project and create a validated plan. Stop after setup. |
 | `$port-start` | In a fresh session, launch the scheduler and get the dashboard URL. |
 | `$port-status` | Read progress, evidence and blockers without dispatching work. |
-| `$port-resume` | Reconcile interrupted attempts and reopen blocked work after an explicit resume. |
+| `$port-resume` | Reconcile interrupted attempts and retry gaps whose inputs changed. |
 
 The skills resolve the tooling from the installation and the project from the current directory. Lookup stops at the nearest Git root. Setup runs from the project root.
 
@@ -42,7 +42,7 @@ cd "$example"
 "$port" dashboard
 ```
 
-Open the printed loopback address. Stop the standalone dashboard with Ctrl+C. Each checkout gets its own database and a dynamically allocated port. A running supervisor serves its dashboard until it exits. Use the standalone command after a run ends.
+Open the printed loopback address. Stop the standalone dashboard with Ctrl+C. Each checkout gets its own database and a dynamically allocated port. A background run keeps its dashboard available when blocked. A new run publishes its own URL and retires the old listener. A standalone dashboard can share the database without holding the scheduler lock.
 
 ## Operation
 
@@ -63,9 +63,9 @@ A foreground run stays attached. A background run uses a detached local process.
 
 Add `--build-ahead NAME` to start or resume to use a smoke check from `verification.controls`. Pick a fast offline check that exercises a working build. This mode is opt-in per launch. The supervisor preserves it across scheduler restarts.
 
-When a case has editable files and an explicit missing-proof marker, the scheduler can ask for one independent implementation pass per plan version before prerequisites finish. It skips existing proof, external signoff and invalid receipts. Builders share the normal worker limit and file reservations. They must support edits with local evidence. The integrator tries each proposal against the named smoke check and the case's offline controls, restoring the original files on failure or interruption. A concurrent edit stops recovery for inspection.
+When a case has editable files and an explicit missing-proof marker, the scheduler can ask for an independent implementation pass before prerequisites finish. It skips existing proof, external signoff and invalid receipts. Builders share the normal worker limit and file reservations. They must support edits with local evidence. The integrator tries each proposal against the named smoke check and the case's offline controls, restoring the original files on failure or interruption. A concurrent edit stops recovery for inspection.
 
-The dashboard lists applied changes separately. A case stays pending until its prerequisites and all normal checks pass. Only the integrated acceptance run can finish the project.
+The scheduler retries temporary builder errors up to three attempts with increasing delays. Failed and declined proposals wait for changed inputs. The dashboard lists applied changes separately. A case stays pending until its prerequisites and all normal checks pass. Only the integrated acceptance run can finish the project.
 
 ### Plan and verification
 
@@ -75,8 +75,10 @@ For an existing game, setup can [import reviewed evidence](skills/port-init/form
 
 1. The scheduler dispatches ready cases in roadmap order, respecting dependencies, the configured worker limit and exclusive file ownership. Every pending case starts with a local check. A passing case costs no model turn.
 2. On an actionable failure, a fresh read-only Codex thread proposes exact text replacements. The scheduler checks file ownership and original hashes, saves the previous contents, applies the change, then reruns the case. One offline check and one named reference can run concurrently. Writes wait for complete check batches and exclude all checks.
-3. Missing inputs can return a configured `unavailable_exit` to park a case as `evidence` until explicit resume. Verification-only failures block without calling a model. Independent cases continue while a failed attempt waits. The default worker timeout is 600 seconds. Repeated failures escalate to a lead model on the third attempt. In a verification-enabled project, a lead gets one chance to split a stalled implementation into smaller repairs after an explicit blocker or three ordinary failures. Otherwise the case parks. Recognized quota errors retry with increasing delays up to an hour.
-4. Once all cases pass, the scheduler reruns every referenced check on the integrated checkout. A regression reopens the case and its dependents. Completion covers the declared acceptance cases only. Extend the plan with `$port-init` if it misses behavior. A changed plan retains matching baseline evidence and requeues the other cases.
+3. Missing inputs can return a configured `unavailable_exit` to park a case as `evidence` until a relevant input changes. The scheduler checks for new inputs at resume and when the queue drains. Verification-only failures block without calling a model. Independent cases continue while a failed attempt waits. The default worker timeout is 600 seconds. Repeated failures escalate to a lead model on the third attempt. In a verification-enabled project, a lead gets one chance to split a stalled implementation into smaller repairs after an explicit blocker or three ordinary failures. Otherwise the case parks. Recognized quota errors retry with increasing delays up to an hour.
+4. Once all cases pass, the scheduler reruns every referenced check on the integrated checkout. A regression reopens the case and its dependents. Completion covers the declared acceptance cases only. Extend the plan with `$port-init` if it misses behavior. A changed plan retains matching cases and their history. The first run after upgrading rechecks old passes that lack input fingerprints. Reported token totals and saved attempts survive the upgrade.
+
+For a new external input that the scheduler cannot see, write a short, distinct description of the change to `.port/local/recheck/<task-id>` before resuming. This requests another attempt. The case still needs all its checks and approvals. An unchanged signal has no effect.
 
 The default concurrency is eight, configurable from one to 32. For an existing queue, put one integer in `.port/local/workers` before start or resume. It overrides the profile on this machine without invalidating progress. Remove that file to restore the profile setting on the next launch. Start small. An optional `[models]` table maps `focus`, `build` and `lead` to Codex model IDs. Defaults are GPT-6 Luna, GPT-6.2 Sol and GPT-6.3 Astra. Missing catalog entries fall back to the catalog default. Availability depends on your account. The worker requests early compaction at 48,000 tokens and stores results outside the model context.
 
@@ -91,7 +93,7 @@ The dashboard displays planning, checking and review activity alongside the orig
 - **Checks execute as your local user, outside the worker sandbox.** A check can execute code proposed by a model. Review the project, check programs and edit scopes. Use a disposable environment without secrets for untrusted code. Avoid destructive commands and network actions. Live checks require explicit authorization for the named comparisons and isolated, serialized execution by the integrator.
 - Use only authorized local materials. Respect project instructions and include only code or data you can redistribute. This tool never commits, pushes or publishes a game's files.
 - Keep acceptance programs independent of worker-editable files. A check must exit zero and print its configured literal marker. Choose a marker produced only by a real successful assertion. Use unique, repeatable checks. A successful smoke test establishes only its own scope.
-- Outside the optional build-ahead pass, applied edits remain in the checkout even after a failed check. Review the diff before committing. Interrupted writes leave an integration journal. Mixed edits require manual reconciliation with the saved originals. Avoid editing the same files during a run.
+- Both ordinary repairs and early proposals use a reversible trial. Failed checks and interruptions restore owned changes. If a repair passes its failing check and only later proof is missing, the repair can stay pending that proof. Review the diff before committing. Interrupted writes leave an integration journal. Mixed edits require manual reconciliation with the saved originals. Avoid editing the same files during a run.
 - The watchdog monitors the scheduler heartbeat. It retries an unexpected scheduler exit up to three times. It cannot recover its own termination, a powered-off machine or a missing credential. Use status and explicit resume after an interruption. If a check was interrupted, confirm its process has stopped before reconciling its lease.
 - There is no guarantee of uninterrupted service. A paused or blocked run is incomplete. Keep the saved database and resolve any reported blocker before resuming.
 
