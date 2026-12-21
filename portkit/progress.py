@@ -81,6 +81,7 @@ def reconsider(s, rows, done, previous=()):
             for field in ("actions", "triage", "reconsidered", "approved", "repair", "reviews"):
                 data.pop(field, None)
             data["round"] = 0
+            data["revisit_gap"] = bool(meta(db, pin)) and v.has_gap(data.get("plan", {}))
             data["inventory"] = v.relevant_inventory(p, task, inventory)
             put(db, v.state_key(p, key), json.dumps(data))
         db.execute("UPDATE jobs SET failures=0, retry=0 WHERE id=?", (key,))

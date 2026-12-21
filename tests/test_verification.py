@@ -244,11 +244,55 @@ unavailable_exit=77
         self.assertEqual(state["tasks"][0]["status"], "evidence")
         self.assertEqual(self.calls, [])
 
-    def test_escalate_missing_author_once(self):
+    def test_empty_plan_with_missing_input_stops_after_one_call(self):
         empty = dict(summary="Need trace", steps=[], blocker="Missing input")
-        result = self.simulate([empty, empty])
-        self.assertEqual(self.calls, ["plan", "plan"])
+        result = self.simulate([empty])
+        self.assertEqual(self.calls, ["plan"])
         self.assertEqual(result["tasks"][0]["status"], "evidence")
+
+    def test_empty_plan_without_reason_gets_one_correction(self):
+        empty = dict(summary="No test", steps=[], blocker="")
+        self.simulate([empty, plan(), verdict()])
+        self.assertEqual(self.calls, ["plan", "plan", "review"])
+
+    def test_changed_evidence_revisits_real_gap_once_and_sends_path(self):
+        first = plan(blocker="Missing original input")
+        self.simulate([first])
+        self.assertEqual((self.root / "runs").read_text(), "x")
+        self.simulate([], "resume")
+        signal = self.p.local / "recheck/demo"
+        signal.parent.mkdir()
+        signal.write_text("Partial fixture available")
+        second = plan(test="better", blocker="Missing repeat")
+        result = self.simulate([second], "resume")
+        self.assertEqual(result["tasks"][0]["status"], "evidence")
+        report = self.root / result["tasks"][0]["verification"]["report"]
+        self.assertEqual(json.loads(report.with_name("request.json").read_text())
+                         ["context"]["local_evidence"], ".port/local/recheck/demo")
+        self.simulate([], "resume")
+        self.assertEqual(self.calls, ["plan", "plan"])
+        signal.write_text("Repeat available")
+        result = self.simulate([plan(test="better"), verdict()], "resume")
+        self.assertEqual(result["phase"], "complete")
+        self.assertEqual(self.calls, ["plan", "plan", "plan", "review"])
+
+    def test_partial_plan_still_exposes_measured_repair(self):
+        (self.root / "count").write_text("0")
+        fix = dict(outcome="proposed", summary="Increment", edits=[dict(path="count", old="0", new="1")])
+        result = self.simulate([plan(blocker="Missing additional fixture"), verdict("repair"), fix])
+        self.assertEqual(self.calls, ["plan", "review", "implementation"])
+        self.assertEqual((self.root / "count").read_text(), "1")
+        self.assertEqual(result["tasks"][0]["status"], "evidence")
+        self.assertFalse(list(self.p.local.rglob("receipt.json")))
+
+    def test_planner_timeout_never_assigns_implementation_triage(self):
+        from portkit.scheduler import Scheduler
+        s = Scheduler(self.p, self.db)
+        for stage in ("planning", "reviewing"):
+            with self.db:
+                self.db.execute("UPDATE jobs SET status=?, failures=2 WHERE id='demo'", (stage,))
+            s.fail("demo", TimeoutError())
+            self.assertEqual(snapshot(self.p, self.db)["tasks"][0]["status"], "blocked")
 
     def test_no_automatic_release_signoff(self):
         self.task["external_evidence"] = "Needs external signoff"
@@ -391,7 +435,8 @@ unavailable_exit=77
 
     def test_unavailable_source_stays_open(self):
         unmet = plan(blocker="Missing integrator-reviewed evidence and independent fixture")
-        result = self.simulate([unmet, unmet])
+        result = self.simulate([unmet])
+        self.assertEqual(self.calls, ["plan"])
         self.assertEqual(result["tasks"][0]["status"], "evidence")
         self.assertNotIn("review", self.calls)
 

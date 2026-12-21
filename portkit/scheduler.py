@@ -95,8 +95,10 @@ class Scheduler:
             x in note.lower() for x in ("rate limit", "usage limit", "429", "quota"))
         with self.db:
             self.db.execute("UPDATE jobs SET failures=failures+1 WHERE id=?", (key,))
-            n = self.db.execute("SELECT failures FROM jobs WHERE id=?", (key,)).fetchone()[0]
-            if not permanent and not triage and n >= 3 and not quota and self.p.config.get("verification") \
+            n, stage = self.db.execute("SELECT failures,status FROM jobs WHERE id=?", (key,)).fetchone()
+            # A planner or reviewer outage is not an implementation failure.
+            if not permanent and not triage and stage not in ("planning", "reviewing") \
+                    and n >= 3 and not quota and self.p.config.get("verification") \
                     and self.p.items[key]["files"] and not v.state(self.p, self.db, key).get("actions"):
                 event(self.db, key, "replan", note)
             elif permanent or n >= (6 if quota else 3):
@@ -305,8 +307,9 @@ class Scheduler:
                     except (EvidenceUnavailable, v.Request) as request:
                         if isinstance(request, v.Request) and request.context.get("failure"):
                             raise ValueError(request.context["failure"]) from request
-                        if index < failed_at or (
-                                control == failed_control and isinstance(request, EvidenceUnavailable)):
+                        unavailable = (isinstance(request, EvidenceUnavailable)
+                                       and not isinstance(request, v.PartialEvidence))
+                        if index < failed_at or (control == failed_control and unavailable):
                             raise
                         deferred = request
                         break
