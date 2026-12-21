@@ -9,7 +9,7 @@ from .project import put, snapshot
 
 
 @contextmanager
-def serve(project, db):
+def serve(project, db, *, publish=True):
     assets = Path(__file__).resolve().parent.parent / "dashboard"
 
     class Handler(BaseHTTPRequestHandler):
@@ -60,13 +60,15 @@ def serve(project, db):
         url = "http://" + server.address
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        with db:
-            put(db, "dashboard", url)
+        if publish:
+            with db:
+                put(db, "dashboard", url)
         try:
             yield url
         finally:
             server.closed.set()
             server.shutdown()
             thread.join()
-            with db:
-                put(db, "dashboard", "")
+            if publish:
+                with db:
+                    db.execute("UPDATE meta SET value='' WHERE key='dashboard' AND value=?", (url,))

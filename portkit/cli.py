@@ -1,7 +1,7 @@
 """Foreground CLI and detached supervisor for a single project."""
 import argparse
 import asyncio
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import fcntl
 import json
 import os
@@ -19,68 +19,132 @@ ENTRY = Path(__file__).resolve().parent.parent / "port.py"
 
 
 @contextmanager
-def lock(project):
+def lock(project, *, handoff=False):
     with (project.local / "lock").open("a") as out:
-        try:
-            fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("This checkout already has an active supervisor") from None
+        # A terminal event may reach the dashboard just before the old
+        # scheduler exits. Allow its supervisor one poll cycle to release.
+        deadline = time.monotonic() + (2 if handoff else 0)
+        while True:
+            try:
+                fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("This checkout already has an active supervisor") from None
+                time.sleep(0.05)
         yield out
+
+
+def wait_for_checks(project, db):
+    """A dead scheduler's checks run in separate sessions. Never duplicate them."""
+    deadlines = {}
+    while not project.stop.exists():
+        live = False
+        for name in ("check.json", "offline-check.json"):
+            path = project.local / name
+            if not path.exists():
+                continue
+            lease = json.loads(path.read_text())
+            require(isinstance(lease, dict), f"Invalid check lease. Inspect {name} before resuming.")
+            pid, key = lease.get("pid"), lease.get("check")
+            require(type(pid) is int and pid > 1 and key in project.checks,
+                    f"Interrupted check launch. Inspect {name} before resuming.")
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                continue  # Scheduler reconciliation removes the stale lease.
+            if name not in deadlines:
+                remaining = project.checks[key].get("timeout", 300) - max(0, time.time() - path.stat().st_mtime)
+                deadlines[name] = time.monotonic() + max(0, remaining) + 10
+                with db:
+                    event(db, "", "recovering", f"Waiting for {key} (group {pid}) before recovery")
+            require(time.monotonic() < deadlines[name],
+                    f"{key} still running after timeout. Inspect {name} and process group {pid}.")
+            live = True
+        if not live:
+            return
+        time.sleep(1)
 
 
 def watch(project, db, mode, handle, options):
     count = 0
     child_env = dict(os.environ, PORT_LOCK_FD=str(handle.fileno()))
     pulse = project.local / "heartbeat"
-    with serve(project, db) as url:
-        print(url, flush=True)
-        while not project.stop.exists():
-            pulse.touch()
-            child = subprocess.Popen([sys.executable, str(ENTRY), "_schedule", mode, *options],
-                                     cwd=project.root, env=child_env, pass_fds=(handle.fileno(),))
-            while child.poll() is None:
-                if time.time() - pulse.stat().st_mtime > 60:
-                    child.kill()
-                    child.wait()
-                    break
-                time.sleep(1)
-            if child.returncode == 0 or project.stop.exists() or meta(db, "phase") in ("complete", "blocked"):
-                break
-            count += 1
-            if count > 3:
-                with db:
-                    event(db, "", "blocked", "Repeated scheduler exits. Inspect supervisor.log")
-                break
-            mode = "recover"
-            time.sleep(count)
-        if project.stop.exists() and meta(db, "phase") != "complete":
+    while not project.stop.exists():
+        try:
+            wait_for_checks(project, db)
+        except (OSError, ValueError, TypeError) as exc:
             with db:
-                event(db, "", "paused", "Stop requested")
+                event(db, "", "blocked", str(exc))
+            return
+        if project.stop.exists():
+            break
+        previous = db.execute("SELECT max(seq) FROM events").fetchone()[0] or 0
+        pulse.touch()
+        child = subprocess.Popen([sys.executable, str(ENTRY), "_schedule", mode, *options],
+                                 cwd=project.root, env=child_env, pass_fds=(handle.fileno(),))
+        while child.poll() is None:
+            if time.time() - pulse.stat().st_mtime > 60:
+                child.kill()
+                child.wait()
+                break
+            time.sleep(1)
+        # A stale blocked phase from before startup must not suppress recovery.
+        terminal = db.execute("""SELECT status FROM events WHERE task='' AND seq>?
+                                 ORDER BY seq DESC LIMIT 1""", (previous,)).fetchone()
+        if project.stop.exists() or (terminal and terminal[0] in ("complete", "blocked", "paused")):
+            break
+        count += 1
+        if count > 3:
+            with db:
+                event(db, "", "blocked", "Repeated scheduler exits. Inspect supervisor.log")
+            break
+        with db:
+            event(db, "", "recovering", f"Scheduler exited {child.returncode}. Restart {count}/3")
+        mode = "recover"
+        time.sleep(count)
+    if project.stop.exists() and meta(db, "phase") != "complete":
+        with db:
+            event(db, "", "paused", "Stop requested")
 
 
-def launch(project, db, mode, background, options):
+def launch(project, db, mode, background, options, detached=False):
     require(meta(db, "phase") == "ready" or mode == "resume", "Existing run. Use resume.")
     require(not project.stop.exists() or mode == "resume", "Paused. Use resume.")
     if background:
+        old_url = meta(db, "dashboard")
         with (project.local / "supervisor.log").open("ab") as log:
-            proc = subprocess.Popen([sys.executable, str(ENTRY), mode, *options], cwd=project.root,
+            proc = subprocess.Popen([sys.executable, str(ENTRY), mode, "--_detached", *options], cwd=project.root,
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                     start_new_session=True)
         for _ in range(100):
             if proc.poll() is not None:
                 require(proc.returncode == 0, "Launch failed. Inspect .port/local/supervisor.log")
                 break
-            if meta(db, "dashboard"):
+            if (url := meta(db, "dashboard")) and url != old_url:
                 break
             time.sleep(0.1)
-        print(meta(db, "dashboard") or meta(db, "phase"))
+        url = meta(db, "dashboard")
+        require(not url or url != old_url, "Supervisor did not publish a new dashboard. Inspect supervisor.log")
+        print(url or meta(db, "phase"))
         return
-    with lock(project) as handle:
-        if mode == "resume" and project.stop.exists():
-            project.stop.unlink()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, lambda *_: project.stop.touch())
-        watch(project, db, mode, handle, options)
+    with ExitStack() as stack:
+        with lock(project, handoff=mode == "resume" and meta(db, "phase") == "blocked") as handle:
+            if mode == "resume" and project.stop.exists():
+                project.stop.unlink()
+            url = stack.enter_context(serve(project, db))
+            print(url, flush=True)
+            with ExitStack() as signals:
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    old = signal.signal(sig, lambda *_: project.stop.touch())
+                    signals.callback(signal.signal, sig, old)
+                watch(project, db, mode, handle, options)
+        # Keep the final reason visible without holding the scheduler lock.
+        # A new run publishes its own URL and retires this listener.
+        if detached and meta(db, "phase") == "blocked":
+            while (not project.stop.exists() and project.db.exists()
+                   and meta(db, "dashboard") == url and meta(db, "version") == project.version):
+                time.sleep(1)
 
 
 def main():
@@ -89,6 +153,7 @@ def main():
                                             "_schedule"])
     parser.add_argument("mode", nargs="?", choices=["start", "resume", "recover"])
     parser.add_argument("--background", action="store_true")
+    parser.add_argument("--_detached", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--build-ahead", metavar="OFFLINE_CHECK",
                         help="Allow independent implementation before final evidence")
     args = parser.parse_args()
@@ -116,11 +181,11 @@ def main():
             count = db.execute("SELECT COUNT(*) FROM jobs WHERE status='verified'").fetchone()[0]
         print(f"{p.config['game']}: {count}/{len(p.tasks)} cases verified")
         return
-    with closing(p.connect(readonly=command == "status")) as db:
+    with closing(p.connect(readonly=command in ("status", "dashboard"))) as db:
         if command == "status":
             print(json.dumps(snapshot(p, db), indent=2))
         elif command == "dashboard":
-            with lock(p), serve(p, db) as url:
+            with serve(p, db, publish=False) as url:
                 print(url, flush=True)
                 try:
                     while True:
@@ -134,4 +199,4 @@ def main():
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             asyncio.run(execute(p, db, args.mode, build_check=args.build_ahead))
         else:
-            launch(p, db, command, args.background, options)
+            launch(p, db, command, args.background, options, args._detached)

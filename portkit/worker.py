@@ -1,10 +1,36 @@
 """One disposable, read-only Codex app-server process per attempt."""
-import asyncio
-import json
 import os
 import signal
-from contextlib import suppress
+import sys
 
+
+def _own_session():
+    """Reap this private Codex group even if its scheduler is killed."""
+    import subprocess
+    import time
+
+    parent = int(sys.argv[1])
+    if os.getpid() != os.getsid(0) or os.getppid() != parent:
+        return 1
+    # The child resets caught signals on exec. Keep the leader alive through
+    # TERM so the scheduler can escalate a stubborn child without PID reuse.
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    child = subprocess.Popen(sys.argv[2:])
+    while child.poll() is None:
+        if os.getppid() != parent:
+            os.killpg(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+            os.killpg(os.getpid(), signal.SIGKILL)
+        time.sleep(0.2)
+    return child.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(_own_session())
+
+import asyncio
+import json
+from contextlib import suppress
 from .project import require
 
 
@@ -49,7 +75,8 @@ async def run_worker(project, task, failures, last, folder, report, command=None
     command = command or ["codex", "app-server", "-c", "model_auto_compact_token_limit=48000"]
     with (folder / "worker.log").open("xb") as err:
         proc = await asyncio.create_subprocess_exec(
-            *command, cwd=project.root, env={**os.environ, "CODEX_PORT_WORKER": "1"},
+            sys.executable, "-I", "-S", __file__, str(os.getpid()), *command,
+            cwd=project.root, env={**os.environ, "CODEX_PORT_WORKER": "1"},
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=err, start_new_session=True, limit=8 << 20)
         sequence = 0

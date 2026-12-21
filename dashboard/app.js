@@ -9,6 +9,13 @@ function tag(name, text, state) {
 function render(data) {
   for (const id of ["game", "goal", "phase"]) byId(id).textContent = data[id];
   const tasks = data.tasks;
+  const phaseEvent = data.events.find(e => !e.task && e.status === data.phase);
+  const reason = byId("reason");
+  reason.hidden = !["blocked", "paused", "failed", "recovering"].includes(data.phase);
+  reason.textContent = phaseEvent?.note || data.phase;
+  if (data.phase === "blocked") {
+    reason.textContent += " Open tasks marked evidence or blocked to see what is missing.";
+  }
   const count = status => tasks.filter(t => t.status === status).length;
   const tokens = tasks.reduce((sum, task) => sum + task.tokens, 0);
   byId("progress").max = tasks.length;
@@ -16,6 +23,7 @@ function render(data) {
   byId("stats").textContent = [
     count("verified") + " / " + tasks.length + " verified",
     tasks.filter(t => t.implementation?.applied).length + " build-ahead changes applied",
+    count("pending") + " pending", count("integrating") + " integrating",
     count("planning") + " planning", count("reviewing") + " reviewing",
     count("working") + " working", count("checking") + " checking",
     count("evidence") + " need evidence", count("blocked") + " blocked", count("retry") + " retrying",
@@ -55,6 +63,9 @@ function render(data) {
     const row = document.createElement("li");
     row.append(tag("time", new Date(e.at * 1000).toLocaleTimeString()),
       tag("b", e.status, e.status), tag("p", e.task || e.note));
+    if (e.task && ["evidence", "blocked", "retry"].includes(e.status)) {
+      row.append(tag("p", e.note.slice(0, 180)));
+    }
     return row;
   }));
 }
