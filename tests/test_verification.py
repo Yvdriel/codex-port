@@ -16,9 +16,10 @@ def plan(checks=(), test="one", fields=("value",), blocker=""):
         dict(goal="Counter advances", fields=list(fields), checks=list(checks), test=test)])
 
 
-def verdict(value="accept"):
+def verdict(value="accept", check="experiment", measurement="PORT_MEASUREMENT"):
     return dict(verdict=value, summary="Independent measurement", coverage=[
-        dict(field="value", evidence="counter output in experiment log")])
+        dict(field="value", step=1, check=check, measurement=measurement,
+             evidence="The counter assertion measured one in the saved fixture")])
 
 
 class VerificationTests(unittest.TestCase):
@@ -41,6 +42,7 @@ if key == 'proof':
     sys.exit(77)
 if key == 'original':
     assert 'CODEX_PORT_SPEC' not in os.environ
+    print('test measured_counter ... ok')
     print('PAIRED')
 else:
     spec = json.loads(Path(os.environ["CODEX_PORT_SPEC"]).read_text())
@@ -48,6 +50,7 @@ else:
     path=Path('runs')
     path.write_text((path.read_text() if path.exists() else '')+'x')
     if Path("count").read_text()=='1' and not (Path("late").exists() and len(path.read_text())>=3):
+        print('PORT_MEASUREMENT {"value":1}')
         print('PASS')
     else:
         sys.exit('counter failed')
@@ -272,17 +275,23 @@ unavailable_exit=77
 
     def test_new_pairs_reopen_missing_native_plan_once(self):
         from portkit.scheduler import Scheduler
-        from portkit.verification import reconsider, save
+        from portkit.progress import reconsider
         self.task["comparison"]["kind"] = "native"
+        self.task["capture_sources"] = ["load"]
         self.load()
         scheduler = Scheduler(self.p, self.db)
-        save(self.p, self.db, "demo", {"inventory": [], "round": 2})
+        scheduler.record("demo", "evidence", "Missing load capture")
         rows = {"demo": {"status": "evidence"}}
+        self.assertFalse(reconsider(scheduler, rows, set()))
+        unrelated = self.p.local / "references/unrelated/new"
+        unrelated.mkdir(parents=True)
+        (unrelated / "hashes.json").write_text("{}")
         self.assertFalse(reconsider(scheduler, rows, set()))
         directory = self.p.local / "references/load/new"
         directory.mkdir(parents=True)
         (directory / "hashes.json").write_text("{}")
         self.assertTrue(reconsider(scheduler, rows, set()))
+        rows["demo"]["status"] = "pending"
         self.assertFalse(reconsider(scheduler, rows, set()))
         self.assertEqual(snapshot(self.p, self.db)["tasks"][0]["status"], "pending")
 
@@ -313,7 +322,8 @@ unavailable_exit=77
     def test_native_requires_named_reference_and_approval(self):
         self.task.update(references=["original"], comparison=dict(kind="native", fields=["value"]))
         self.load()
-        result = self.simulate([plan(), plan(["original"]), verdict()])
+        native = verdict(check="original", measurement="test measured_counter ... ok")
+        result = self.simulate([plan(), plan(["original"]), native])
         self.assertEqual(self.calls, ["plan", "plan", "review"])
         self.assertEqual(result["phase"], "complete")
 
@@ -322,6 +332,120 @@ unavailable_exit=77
                          plan(["run shell"]), plan(test=""), plan(fields=["wrong"])):
             with self.assertRaises(ValueError):
                 validate_plan(self.p, self.task, proposal)
+
+    def test_measurements_must_match_each_native_field(self):
+        from portkit.verification import bind_coverage
+        task = self.p.items["demo"]
+        task.update(comparison=dict(kind="native", fields=["value", "time"]))
+        source = self.root / "sample.log"
+        logs = [dict(step=1, check="original", log=source.name, fields=["value", "time"])]
+        source.write_text("test one ... ok\ntest two ... ok\nPAIRED\n")
+        rows = [dict(step=1, field="value", check="original", measurement="test one ... ok",
+                     evidence="first fixture checks actual value"),
+                dict(step=1, field="time", check="original", measurement="test two ... ok",
+                     evidence="second fixture checks elapsed time")]
+        with self.assertRaisesRegex(ValueError, "repeated measurement"):
+            bind_coverage(self.p, task, rows, logs)
+        rows[1]["measurement"] = "PAIRED"
+        with self.assertRaisesRegex(ValueError, "marker"):
+            bind_coverage(self.p, task, rows, logs)
+        self.p.config["verification"]["paired_marker"] = "MATCHED"
+        logs[0]["check"] = "experiment"
+        for row in rows:
+            row.update(check="experiment", measurement="PORT_OBSERVATIONS")
+        source.write_text('PORT_OBSERVATIONS {"value":[0],"time":[12]}\nMATCHED\n')
+        first = bind_coverage(self.p, task, rows, logs)
+        source.write_text('PORT_OBSERVATIONS {"value":[0],"time":[13]}\nMATCHED\n')
+        second = bind_coverage(self.p, task, rows, logs)
+        self.assertEqual(first["value"], second["value"])
+        self.assertNotEqual(first["time"], second["time"])
+        for bad in [dict(step=2), dict(check="unknown"), dict(measurement="MATCHED"),
+                    dict(evidence=rows[0]["evidence"]), dict(field="value")]:
+            with self.assertRaises(ValueError):
+                bind_coverage(self.p, task, [rows[0], dict(rows[1], **bad)], logs)
+        for bad in ['PORT_OBSERVATIONS {"value":1}\nMATCHED\n', 'MATCHED\n',
+                    'PORT_OBSERVATIONS {"value":1,"time":12}\n']:
+            source.write_text(bad)
+            with self.assertRaises(ValueError):
+                bind_coverage(self.p, task, rows, logs)
+
+    def test_reviewer_cannot_accept_a_marker_alone(self):
+        bad = verdict(measurement="PASS")
+        result = self.simulate([plan(), bad, bad])
+        self.assertEqual(result["tasks"][0]["status"], "evidence")
+        self.assertFalse(result["tasks"][0]["verification"]["approved"])
+        self.assertFalse(list((self.p.local / "runs").glob("*/demo/receipt.json")))
+
+    def test_recheck_requires_fresh_review_for_changed_measurement(self):
+        control = self.root / "run.py"
+        control.write_text(control.read_text().replace(
+            """print('PORT_MEASUREMENT {"value":1}')""",
+            """print('PORT_MEASUREMENT', json.dumps({"value":int(len(path.read_text()) > 1)}))"""))
+        result = self.simulate([plan(), verdict(), verdict()])
+        self.assertEqual(self.calls, ["plan", "review", "review"])
+        self.assertEqual(result["phase"], "complete")
+
+    def test_admin_review_is_available_but_real_blockers_remain(self):
+        result = self.simulate([plan(blocker="Missing integrator-reviewed evidence"), verdict()])
+        self.assertEqual(result["phase"], "complete")
+
+    def test_unavailable_source_stays_open(self):
+        unmet = plan(blocker="Missing integrator-reviewed evidence and independent fixture")
+        result = self.simulate([unmet, unmet])
+        self.assertEqual(result["tasks"][0]["status"], "evidence")
+        self.assertNotIn("review", self.calls)
+
+    def test_fingerprint_covers_imports_inputs_and_selected_capture(self):
+        from portkit.verification import fingerprint
+        task = self.p.items["demo"]
+        helper = self.root / "helper.py"
+        helper.write_text("answer = 0")
+        adapter = self.root / "run.py"
+        adapter.write_text("import helper\n" + adapter.read_text())
+        fixture = self.root / "fixture.dat"
+        fixture.write_text("A")
+        task["inputs"] = ["fixture.dat"]
+        for name in ("selected", "other"):
+            pair = self.p.local / "references" / name / "one"
+            pair.mkdir(parents=True)
+            (pair / "hashes.json").write_text("{}")
+            (pair / "1.raw").write_text("1")
+        def stamp():
+            return fingerprint(self.p, task, plan(test="// replay selected one {}"))
+        original = stamp()
+        (pair / "1.raw").write_text("2")
+        self.assertEqual(stamp(), original)
+        for path in (fixture, helper, self.p.local / "references/selected/one/1.raw"):
+            before = stamp()
+            path.write_text("new")
+            self.assertNotEqual(stamp(), before)
+
+    def test_plan_limits_are_visible_to_author(self):
+        from portkit.verification import PLAN
+        proposal = plan()
+        proposal["steps"] *= 13
+        self.assertEqual(PLAN["properties"]["steps"]["maxItems"], 12)
+        with self.assertRaisesRegex(ValueError, "1 to 12"):
+            validate_plan(self.p, self.task, proposal)
+
+    def test_invalid_cached_plan_requests_replacement_instead_of_a_code_fix(self):
+        from portkit.verification import save
+        save(self.p, self.db, "demo", {"plan": plan(test=""), "approved": "legacy"})
+        result = self.simulate([plan(), verdict()])
+        self.assertEqual(self.calls, ["plan", "review"])
+        self.assertEqual(result["phase"], "complete")
+
+    def test_inventory_prioritizes_eligible_sources(self):
+        from portkit.verification import relevant_inventory
+        task = self.p.items["demo"]
+        task["needs"] = ["parent"]
+        self.p.items["parent"] = dict(id="parent", needs=[], checks=["original"])
+        task["capture_sources"] = ["related"]
+        inventory = ["noise/" + str(i) for i in range(50)] + ["original/capture", "related/capture"]
+        self.assertEqual(relevant_inventory(self.p, task, inventory),
+                         ["original/capture", "related/capture"])
+        with self.assertRaisesRegex(ValueError, "Unapproved check"):
+            validate_plan(self.p, task, plan(["original"]))
 
     def test_planner_failure_during_another_tasks_trial(self):
         from portkit.integration import apply, hashes, reconcile
@@ -367,7 +491,7 @@ unavailable_exit=77
         from unittest.mock import patch
         from portkit.scheduler import UnfinishedIntegration
 
-        def interrupted(*args):
+        def interrupted(*args, **kwargs):
             (self.p.local / "integration.json").write_text("{}")
             raise PermissionError("write interrupted")
 
@@ -390,6 +514,11 @@ unavailable_exit=77
     def test_resume_reuses_plan(self):
         result = self.simulate([plan(), verdict("blocked")])
         self.assertEqual(result["tasks"][0]["status"], "evidence")
+        unchanged = self.simulate([], "resume")
+        self.assertEqual(unchanged["tasks"][0]["status"], "evidence")
+        proof = self.p.local / "comparisons/demo/actual.json"
+        proof.parent.mkdir(parents=True)
+        proof.write_text("{}")
         result = self.simulate([verdict()], "resume")
         self.assertEqual(self.calls, ["plan", "review", "review"])
         self.assertEqual(result["phase"], "complete")

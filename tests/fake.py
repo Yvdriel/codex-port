@@ -33,7 +33,8 @@ for line in sys.stdin:
                 dict(goal="One", test="one", fields=["value"], checks=[])])
         elif "verdict" in fields:
             answer = dict(summary="Measured", verdict="accept", coverage=[
-                dict(field="value", evidence="experiment recorded one")])
+                dict(field="value", step=1, check="experiment", measurement="PORT_MEASUREMENT",
+                     evidence="The counter assertion measured one in the saved fixture")])
         send(method="item/completed", params={"item": {"type": "agentMessage", "text": json.dumps(answer)}})
         send(method="turn/completed", params={"turn": {"id": "A", "status": "completed"}})
         continue
