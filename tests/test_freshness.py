@@ -83,6 +83,8 @@ pass="OK"
             put(self.db, f"build:{version}:d", '{"applied":true}')
             put(self.db, f"verify:{version}:d", '{"report":"old"}')
             put(self.db, f"build:{version}:b", '{"applied":false}')
+            put(self.db, f"wait:{version}:d", "pin")
+            put(self.db, "wait:obsolete:d", "stale")
         self.tasks[1]["accept"] = "stricter"
         self.tasks.append(case("added"))
         self.initialize()
@@ -94,7 +96,11 @@ pass="OK"
         self.assertEqual(meta(self.db, f"build:{self.p.version}:d"), '{"applied":true}')
         self.assertEqual(meta(self.db, f"verify:{self.p.version}:d"), '{"report":"old"}')
         self.assertFalse(meta(self.db, f"build:{self.p.version}:b"))
-        self.assertTrue(meta(self.db, f"build:{version}:b"))
+        self.assertEqual(meta(self.db, f"wait:{self.p.version}:d"), "pin")
+        self.assertFalse(meta(self.db, "wait:obsolete:d"))
+        for kind in ("verify", "build", "wait"):
+            self.assertFalse(self.db.execute("SELECT key FROM meta WHERE key GLOB ?",
+                                             (f"{kind}:{version}:*",)).fetchall())
 
     def test_capacity_edit_preserves_verdict_and_check_edit_is_selective(self):
         self.profile = self.profile.replace("workers=4", "workers=8")

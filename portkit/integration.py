@@ -2,7 +2,7 @@
 import asyncio
 import json
 import os
-import tempfile
+from uuid import uuid4
 
 from .project import digest, require, target
 from .worker import stop_process
@@ -10,13 +10,20 @@ from .worker import stop_process
 
 def atomic(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-        if path.exists():
-            os.fchmod(handle.fileno(), path.stat().st_mode & 0o777)
-    os.replace(handle.name, path)
+    # Exclusive creation applies the process umask without changing it globally.
+    temp = path.parent / (".port-" + uuid4().hex)
+    mode = path.stat().st_mode & 0o777 if path.exists() else None
+    fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if mode is None else mode)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            if mode is not None:
+                os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def hashes(project, files):
@@ -27,7 +34,7 @@ def hashes(project, files):
     return result
 
 
-def apply(project, task, before, result, folder, *, trial=False):
+def apply(project, task, before, result, folder):
     require(result["outcome"] == "proposed" and isinstance(result["edits"], list),
             "Expected a proposed change")
     updates = {}
@@ -48,21 +55,18 @@ def apply(project, task, before, result, folder, *, trial=False):
     if not updates:
         return
     after = {name: digest(text.encode()) for name, text in updates.items()}
-    if trial:
-        require(any(before[k] != after[k] for k in after), "No implementation change")
+    require(any(before[k] != after[k] for k in after), "No implementation change")
     for name in updates:
         if before[name] is not None:
             atomic(folder / "before" / name, target(project.root, name).read_bytes())
     journal = project.local / "integration.json"
     require(not journal.exists(), "Outstanding integration")
     atomic(journal, json.dumps({"before": before, "after": after,
-                                "trial": trial, "attempt": str(folder.relative_to(project.local))}).encode())
+                                "trial": True, "attempt": str(folder.relative_to(project.local))}).encode())
     for name, text in updates.items():
         require(hashes(project, [name])[name] == before[name], f"Concurrent edit: {name}")
         atomic(target(project.root, name), text.encode())
     require(hashes(project, updates) == after, "Concurrent modification")
-    if not trial:
-        journal.unlink()
     return after
 
 
@@ -115,14 +119,8 @@ def reconcile(project):
     journal = project.local / "integration.json"
     if journal.exists():
         data = json.loads(journal.read_text())
-        if data.get("trial"):
-            undo_trial(project, data)
-            journal.unlink()
-            return
-        current = hashes(project, data["after"])
-        require(current == data["after"] or all(value == data["before"][key]
-                for key, value in current.items()),
-                "Mixed integration. Inspect integration.json and restore or finish that batch.")
+        require(data.get("trial") is True, "Mixed or unsupported integration. Inspect integration.json.")
+        undo_trial(project, data)
         journal.unlink()
 
 
@@ -152,7 +150,7 @@ async def check(project, key, folder, *, spec_path=None, changed=()):
             atomic(lease, json.dumps({"check": key, "pid": proc.pid}).encode())
             await asyncio.wait_for(proc.wait(), spec.get("timeout", 300))
         finally:
-            if proc is not None and proc.returncode is None:
+            if proc is not None:
                 await stop_process(proc)
             lease.unlink()
     with log.open(errors="replace") as stream:

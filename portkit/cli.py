@@ -12,7 +12,7 @@ import sys
 import time
 
 from .project import Project, event, find_root, meta, require, snapshot
-from .scheduler import execute
+from .scheduler import UnfinishedIntegration, execute
 from .web import serve
 
 ENTRY = Path(__file__).resolve().parent.parent / "port.py"
@@ -76,11 +76,12 @@ def watch(project, db, mode, handle, options):
         except (OSError, ValueError, TypeError) as exc:
             with db:
                 event(db, "", "blocked", str(exc))
-            return
+            return str(exc)
         if project.stop.exists():
             break
         previous = db.execute("SELECT max(seq) FROM events").fetchone()[0] or 0
         pulse.touch()
+        started = time.monotonic()
         child = subprocess.Popen([sys.executable, str(ENTRY), "_schedule", mode, *options],
                                  cwd=project.root, env=child_env, pass_fds=(handle.fileno(),))
         while child.poll() is None:
@@ -90,20 +91,24 @@ def watch(project, db, mode, handle, options):
                 break
             time.sleep(1)
         # A stale blocked phase from before startup must not suppress recovery.
-        terminal = db.execute("""SELECT status FROM events WHERE task='' AND seq>?
+        terminal = db.execute("""SELECT status,note FROM events WHERE task='' AND seq>?
                                  ORDER BY seq DESC LIMIT 1""", (previous,)).fetchone()
+        if terminal and terminal[0] == "blocked" and child.returncode:
+            return terminal[1]
         if project.stop.exists() or (terminal and terminal[0] in ("complete", "blocked", "paused")):
             break
+        if time.monotonic() - started >= 300 and time.time() - pulse.stat().st_mtime <= 60:
+            count = 0
         count += 1
         if count > 3:
             with db:
                 event(db, "", "blocked", "Repeated scheduler exits. Inspect supervisor.log")
-            break
+            return "Repeated scheduler exits. Inspect supervisor.log"
         with db:
             event(db, "", "recovering", f"Scheduler exited {child.returncode}. Restart {count}/3")
         mode = "recover"
         time.sleep(count)
-    if project.stop.exists() and meta(db, "phase") != "complete":
+    if project.stop.exists() and meta(db, "phase") not in ("complete", "paused"):
         with db:
             event(db, "", "paused", "Stop requested")
 
@@ -138,7 +143,11 @@ def launch(project, db, mode, background, options, detached=False):
                 for sig in (signal.SIGTERM, signal.SIGINT):
                     old = signal.signal(sig, lambda *_: project.stop.touch())
                     signals.callback(signal.signal, sig, old)
-                watch(project, db, mode, handle, options)
+                failure = watch(project, db, mode, handle, options)
+                if failure:
+                    if not detached:
+                        raise ValueError(failure)
+                    print(f"codex-port: {failure}", file=sys.stderr, flush=True)
         # Keep the final reason visible without holding the scheduler lock.
         # A new run publishes its own URL and retires this listener.
         if detached and meta(db, "phase") == "blocked":
@@ -176,7 +185,7 @@ def main():
     if command == "init":
         p.local.mkdir(mode=0o700, exist_ok=True)
         with lock(p):
-            p.initialize()
+            p.initialize(locked=True)
         with closing(p.connect(readonly=True)) as db:
             count = db.execute("SELECT COUNT(*) FROM jobs WHERE status='verified'").fetchone()[0]
         print(f"{p.config['game']}: {count}/{len(p.tasks)} cases verified")
@@ -197,6 +206,12 @@ def main():
             require(fd >= 0 and os.path.samestat(os.fstat(fd), (p.local / "lock").stat()),
                     "Scheduler requires a supervisor")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            asyncio.run(execute(p, db, args.mode, build_check=args.build_ahead))
+            try:
+                asyncio.run(execute(p, db, args.mode, build_check=args.build_ahead))
+            except (ValueError, KeyError, OSError, UnfinishedIntegration):
+                # The supervisor reports the recorded reason once.
+                if meta(db, "phase") == "blocked":
+                    raise SystemExit(1) from None
+                raise
         else:
             launch(p, db, command, args.background, options, args._detached)

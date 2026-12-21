@@ -89,20 +89,21 @@ class Scheduler:
             event(self.db, "", "running", mode)
         self.recheck_inputs(previous)
 
-    def fail(self, key, error, permanent=False):
+    def fail(self, key, error, permanent=False, *, triage=False):
         note = str(error) or type(error).__name__
-        quota = any(x in note.lower() for x in ("rate limit", "usage limit", "429", "quota"))
+        quota = isinstance(error, RuntimeError) and any(
+            x in note.lower() for x in ("rate limit", "usage limit", "429", "quota"))
         with self.db:
             self.db.execute("UPDATE jobs SET failures=failures+1 WHERE id=?", (key,))
             n = self.db.execute("SELECT failures FROM jobs WHERE id=?", (key,)).fetchone()[0]
-            if not permanent and n >= 3 and not quota and self.p.config.get("verification") \
+            if not permanent and not triage and n >= 3 and not quota and self.p.config.get("verification") \
                     and self.p.items[key]["files"] and not v.state(self.p, self.db, key).get("actions"):
                 event(self.db, key, "replan", note)
             elif permanent or n >= (6 if quota else 3):
                 progress.parked(self, key)
                 event(self.db, key, "blocked", note)
             else:
-                delay = min(3600, (60 if quota else 2) * 2 ** min(n - 1, 6))
+                delay = (60 if quota else 2) * 2 ** (n - 1)
                 self.db.execute("UPDATE jobs SET retry=? WHERE id=?", (time.time() + delay * uniform(0.75, 1), key))
                 event(self.db, key, "retry", note)
 
@@ -133,7 +134,7 @@ class Scheduler:
         async with self.writing():
             if not early and not self.ready(task):
                 raise PrerequisiteChanged
-            after = apply(self.p, task, before, result, folder, trial=True)
+            after = apply(self.p, task, before, result, folder)
             require(after, "Empty implementation")
             try:
                 self.record(key, "checking", result["summary"])
@@ -196,10 +197,11 @@ class Scheduler:
                     self.record(key, "pending", f"Reassess after prerequisite: {gap}")
                     return
                 except (ValueError, KeyError, TypeError, RuntimeError, OSError, TimeoutError) as error:
-                    self.fail(key, error, permanent=isinstance(error, PermissionError))
+                    self.record(key, "pending", f"Preparation deferred: {error or type(error).__name__}")
                     return
-        except (ValueError, OSError, TimeoutError):
-            pass  # The normal attempt owns the verdict.
+        except (ValueError, OSError, TimeoutError) as error:
+            self.record(key, "pending", f"Preparation deferred: {error or type(error).__name__}")
+            return
         self.record(key, "pending", "Prepared. Awaiting verified prerequisites.")
 
     async def attempt(self, task, row):
@@ -226,15 +228,26 @@ class Scheduler:
                     used = max(used, data["tokens"])
 
         try:
+            data = v.state(self.p, self.db, key)
             if row["status"] == "replan":
-                request = v.Request("triage", failure=row["note"], previous_attempt=row["evidence"])
+                # Triage has its own retry budget. Preserve the original discrepancy
+                # across transport failures instead of retrying the implementation.
+                data["triage"] = dict(failure=row["note"], previous_attempt=row["evidence"])
+                with self.db:
+                    put(self.db, v.state_key(self.p, key), json.dumps(data))
+                    self.db.execute("UPDATE jobs SET failures=0, retry=0 WHERE id=?", (key,))
+            if data.get("triage"):
                 try:
-                    await self.investigate(task, folder, request)
-                except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError) as exc:
+                    await self.investigate(task, folder, v.Request("triage", **data["triage"]))
+                except (RuntimeError, TimeoutError) as exc:
+                    self.fail(key, exc, triage=True)
+                    return
+                except (ValueError, KeyError, TypeError) as exc:
                     self.fail(key, exc, permanent=True)
                     return
                 with self.db:
                     self.db.execute("UPDATE jobs SET failures=0, retry=0 WHERE id=?", (key,))
+                row = self.db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
             number = 0
             while True:
                 try:
@@ -439,9 +452,10 @@ async def execute(project, db, mode, worker=run_worker, *, build_check=None):
         require(build_check in project.config.get("verification", {}).get("controls", []),
                 "Build ahead requires a configured offline control")
     scheduler = Scheduler(project, db, worker, build_check)
-    scheduler.start(mode)
-    task = asyncio.create_task(scheduler.loop())
+    task = None
     try:
+        scheduler.start(mode)
+        task = asyncio.create_task(scheduler.loop())
         while not task.done():
             (project.local / "heartbeat").touch()
             count = str(len(project.worker_sessions))
@@ -454,12 +468,12 @@ async def execute(project, db, mode, worker=run_worker, *, build_check=None):
             await asyncio.wait([task], timeout=0.5)
         await task
     except asyncio.CancelledError:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         scheduler.record("", "paused", "Run interrupted")
-    except UnfinishedIntegration as error:
-        scheduler.record("", "blocked", error)
-        raise
     except Exception as error:
-        scheduler.record("", "failed", error)
+        # Startup reconciliation and invalid plans require operator input.
+        status = "blocked" if task is None or isinstance(error, (ValueError, UnfinishedIntegration)) else "failed"
+        scheduler.record("", status, error)
         raise

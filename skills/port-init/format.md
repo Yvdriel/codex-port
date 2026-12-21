@@ -137,6 +137,19 @@ can prepare direct successors when lookahead is enabled. Prerequisites still
 gate experiments and implementation. Projects can store immutable pairs in
 `.port/local/references/<check>/<input-digest>/` with a `hashes.json` manifest.
 The scheduler considers captures from the case's allowed references and prerequisite cases. List additional reusable capture names in the task's `capture_sources` array. This grants no launch permission. A changed relevant manifest can wake an unresolved case.
+A reference named `ref.load` matches both `ref.load/<digest>` and
+`load/<digest>`. The planner sees both names in the capture inventory.
+The review fingerprint includes files under both names when a selected
+control or required check uses that reference.
+
+A project runner can support an explicit cross-case replay. Start the first
+line of the experiment with `// replay <check> <digest>`, followed by any
+runner-specific selectors. For example, `// replay load DIGEST` selects
+`.port/local/references/load/DIGEST/` using the exact directory name.
+The scheduler fingerprints that capture even when no named control selects
+it. The runner must validate the digest, paired inputs and observations.
+This header grants no permission to launch a reference.
+
 The manifest alone never counts as proof. The integrated pass reruns measurements
 and reopens invalidated reviews before completion.
 

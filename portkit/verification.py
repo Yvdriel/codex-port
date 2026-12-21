@@ -396,6 +396,7 @@ async def consult(s, task, req, folder):
         if not actions:
             raise EvidenceUnavailable(note)
         require(len(actions) <= 8 and all(a.strip() for a in actions), "Invalid repair steps")
+        data.pop("triage", None)
         data.update(actions=actions, triage_report=location)
     elif mode == "plan":
         if not answer["steps"]:

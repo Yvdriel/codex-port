@@ -69,10 +69,13 @@ async def stop_process(proc):
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         await proc.wait()
+    # The leader can exit successfully while a background helper ignores TERM.
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 async def run_worker(project, task, failures, last, folder, report, command=None):
-    command = command or ["codex", "app-server", "-c", "model_auto_compact_token_limit=48000"]
+    command = command or ["codex", "app-server"]
     with (folder / "worker.log").open("xb") as err:
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-I", "-S", __file__, str(os.getpid()), *command,
@@ -118,9 +121,23 @@ async def run_worker(project, task, failures, last, folder, report, command=None
                 catalog = await request("model/list", limit=100)
                 role = "lead" if failures >= 2 else task.get("role", "build")
                 model, effort = choose(catalog["data"], project.config, role, failures >= 2)
-                thread = await request("thread/start", cwd=str(project.root), model=model,
+                settings = await request("config/read", cwd=str(project.root), includeLayers=False)
+                servers = settings["config"].get("mcp_servers") or {}
+                config = {"model_auto_compact_token_limit": 48000, "features.apps": False,
+                          "mcp_servers": {name: {"enabled": False} for name in servers}}
+                thread = await request("thread/start", cwd=str(project.root), model=model, config=config,
                                        sandbox="read-only", approvalPolicy="never", ephemeral=True)
                 tid = thread["thread"]["id"]
+                # Project, plugin or managed servers may survive a config override.
+                cursor = None
+                while True:
+                    page = await request("mcpServerStatus/list", threadId=tid, limit=100, cursor=cursor)
+                    if any(s["tools"] or s.get("resources") or s.get("resourceTemplates")
+                           for s in page["data"]):
+                        raise PermissionError("MCP access still enabled on worker thread")
+                    cursor = page.get("nextCursor")
+                    if not cursor:
+                        break
                 report(model=model, thread=tid, effort=effort)
                 brief = {"task": task, "previous": last, "failures": failures,
                          "checks": [project.checks[k] for k in task["checks"]]}

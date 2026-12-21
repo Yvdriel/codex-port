@@ -194,6 +194,10 @@ def migrate_jobs(project, db, old):
         if key in jobs and jobs[key]["status"] != "verified":
             if not keep or jobs[key]["status"] in ("checking", "working", "integrating", "planning", "reviewing"):
                 db.execute("UPDATE jobs SET status='pending', failures=0, retry=0 WHERE id=?", (key,))
+    if old and old != project.version:
+        for kind in ("verify", "build", "wait"):
+            db.execute("DELETE FROM meta WHERE key GLOB ? AND key NOT GLOB ?",
+                       (f"{kind}:*:*", f"{kind}:{project.version}:*"))
     put(db, "contracts", json.dumps(current))
 
 

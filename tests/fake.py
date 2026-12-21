@@ -1,5 +1,6 @@
 """Offline stand-in for the Codex stdio protocol."""
 import json
+import os
 import sys
 
 
@@ -18,7 +19,18 @@ for line in sys.stdin:
     elif method == "model/list":
         result = {"data": [{"model": "fake", "isDefault": True,
                             "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}]}
+    elif method == "config/read":
+        result = {"config": {"mcp_servers": {"fixture": {"enabled": True}}}}
+    elif method == "mcpServerStatus/list":
+        assert params["threadId"] == "T"
+        if os.getenv("FAKE_MCP_LEAK"):
+            result = ({"data": [{"tools": {"echo": {}}}]} if params.get("cursor")
+                      else {"data": [], "nextCursor": "again"})
+        else:
+            result = {"data": []}
     elif method == "thread/start":
+        assert params["config"] == {"model_auto_compact_token_limit": 48000, "features.apps": False,
+                                    "mcp_servers": {"fixture": {"enabled": False}}}
         assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never"
         result = {"thread": {"id": "T"}}
     elif method == "turn/start":

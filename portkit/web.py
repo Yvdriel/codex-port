@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import threading
 
@@ -62,6 +63,7 @@ def serve(project, db, *, publish=True):
         thread.start()
         if publish:
             with db:
+                put(db, "dashboard_pid", str(os.getpid()))
                 put(db, "dashboard", url)
         try:
             yield url
@@ -71,4 +73,5 @@ def serve(project, db, *, publish=True):
             thread.join()
             if publish:
                 with db:
-                    db.execute("UPDATE meta SET value='' WHERE key='dashboard' AND value=?", (url,))
+                    db.execute("DELETE FROM meta WHERE key IN ('dashboard', 'dashboard_pid') "
+                               "AND EXISTS (SELECT 1 FROM meta WHERE key='dashboard' AND value=?)", (url,))

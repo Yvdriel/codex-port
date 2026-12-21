@@ -167,7 +167,7 @@ unavailable_exit=77
         scope = ["count", "new"]
         edits = [dict(path="count", old="1", new="2"), dict(path="new", old="", new="test")]
         apply(self.p, dict(files=scope), hashes(self.p, scope),
-              dict(outcome="proposed", edits=edits), folder, trial=True)
+              dict(outcome="proposed", edits=edits), folder)
         (self.root / "new").write_text("someone else")
         with self.assertRaisesRegex(ValueError, "Concurrent edit"):
             reconcile(self.p)
@@ -471,7 +471,7 @@ unavailable_exit=77
                 folder = self.p.local / "runs" / "other"
                 folder.mkdir(exist_ok=True)
                 result = dict(outcome="proposed", edits=[dict(path="other", old="", new="test")])
-                apply(self.p, dict(files=["other"]), hashes(self.p, ["other"]), result, folder, trial=True)
+                apply(self.p, dict(files=["other"]), hashes(self.p, ["other"]), result, folder)
                 writing.set()
                 try:
                     await attempt

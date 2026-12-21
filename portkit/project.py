@@ -2,6 +2,7 @@
 from contextlib import closing
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -91,6 +92,7 @@ class Project:
         require(self.config["schema"] == 1 and self.config["game"].strip()
                 and self.config["goal"].strip(), "Invalid profile")
         self.pool = self.config.get("workers", 8)
+        require(type(self.pool) is int, "Expected integer workers")
         # Capacity belongs to this machine. It must not invalidate saved proofs.
         capacity = self.local / "workers"
         require(not capacity.is_symlink(), "Invalid worker override")
@@ -98,7 +100,8 @@ class Project:
             require(capacity.is_file(), "Expected a worker count in .port/local/workers")
             self.pool = int(capacity.read_text().strip())
         self.timeout = self.config.get("timeout", 600)
-        require(1 <= self.pool <= 32 and 1 <= self.timeout <= 7200, "Invalid workers or timeout")
+        require(type(self.timeout) is int and 1 <= self.pool <= 32 and 1 <= self.timeout <= 7200,
+                "Invalid workers or timeout")
         self.checks = self.config["checks"]
         for key, check in self.checks.items():
             if "unavailable_exit" in check:
@@ -108,6 +111,7 @@ class Project:
             argv = check["argv"]
             require(isinstance(argv, list) and argv and all(isinstance(s, str) for s in argv)
                     and isinstance(check["pass"], str) and check["pass"].strip()
+                    and type(check.get("timeout", 300)) is int
                     and 1 <= check.get("timeout", 300) <= 7200, f"Invalid check {key}")
         self.tasks = json.loads(roadmap)
         validate(self.tasks, self.checks, self.root)
@@ -120,7 +124,7 @@ class Project:
                 require(not any(name in check["argv"] for check in self.checks.values()),
                         f"Check program must remain outside editable scope: {name}")
 
-    def initialize(self):
+    def initialize(self, *, locked=False):
         from .baseline import migrate
         from .freshness import migrate_jobs, refresh
 
@@ -146,7 +150,7 @@ class Project:
                     migrate(self, db)
                     refresh(self, db)
                 return
-            require(not old or meta(db, "phase") in ("ready", "complete", "blocked", "paused", "failed"),
+            require(locked or not old or meta(db, "phase") in ("ready", "complete", "blocked", "paused", "failed"),
                     "Pause and reconcile the existing run before changing the plan")
             require(not (self.local / "integration.json").exists(), "Unresolved integration")
             migrate_jobs(self, db, old)
@@ -184,9 +188,26 @@ def event(db, task, status, note):
     db.execute("INSERT INTO events(at, task, status, note) VALUES (?,?,?,?)",
                (time.time(), task, status, message))
     if task:
+        if status == "verified":
+            db.execute("UPDATE jobs SET failures=0, retry=0 WHERE id=?", (task,))
         db.execute("UPDATE jobs SET status=?, note=? WHERE id=?", (status, message, task))
     else:
         put(db, "phase", status)
+
+
+def dashboard_url(db):
+    url = meta(db, "dashboard")
+    if url:
+        try:
+            pid = int(meta(db, "dashboard_pid") or 0)
+            if pid <= 1:
+                return ""
+            os.kill(pid, 0)
+        except (ProcessLookupError, ValueError, OverflowError):
+            return ""
+        except PermissionError:
+            pass  # The publisher exists, but this process cannot signal it.
+    return url
 
 
 def snapshot(project, db):
@@ -223,6 +244,6 @@ def snapshot(project, db):
     return {"game": project.config["game"], "goal": project.config["goal"],
             "heartbeat": heartbeat, "last_verified": last[0] if last else None, "ready": ready,
             "sessions": int(meta(db, "sessions") or 0) if active else 0, "checks": checks,
-            "phase": phase, "dashboard": meta(db, "dashboard"), "workers": project.pool,
+            "phase": phase, "dashboard": dashboard_url(db), "workers": project.pool,
             "tasks": [dict(t, **{k: v for k, v in rows[t["id"]].items() if k != "id"})
                       for t in project.tasks], "events": events}
