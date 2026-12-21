@@ -2,6 +2,7 @@
 from hashlib import file_digest
 import json
 
+from .freshness import accept
 from .project import digest, event, meta, put, require, target
 
 
@@ -54,7 +55,13 @@ def migrate(project, db, *, setup=False):
     require(not path.is_symlink(), "Invalid baseline path")
     data = json.loads(path.read_text()) if path.exists() else {}
     require(isinstance(data, dict), "Expected baseline evidence keyed by task ID")
-    candidates = set(data).intersection(project.items) if setup else imported
+    # A prior run supersedes historical evidence. Never overwrite its live results.
+    candidates = imported.copy()
+    if setup:
+        candidates.update(key for key, in db.execute(
+            "SELECT id FROM jobs WHERE status='pending' AND attempt=0") if key in data)
+    ordinary = {key for key, in db.execute(
+        "SELECT id FROM jobs WHERE status='verified' AND evidence!='baseline.json'")}
     valid, rejected, cache = {}, {}, {}
     for key in sorted(candidates):
         try:
@@ -63,13 +70,14 @@ def migrate(project, db, *, setup=False):
             if setup and not meta(db, pin):
                 put(db, pin, stamp)
             require(meta(db, pin) == stamp, "Evidence, inputs or acceptance criteria changed")
+            put(db, f"baseline-inputs:{key}", json.dumps(data[key]["inputs"]))
             valid[key] = summary
         except (OSError, ValueError, KeyError, TypeError) as exc:
             rejected[key] = f"Baseline requires verification: {exc}"
 
     # An unverified prerequisite must not be bypassed by its imported children.
     while True:
-        invalid = [k for k in valid if not set(project.items[k]["needs"]) <= valid.keys()]
+        invalid = [k for k in valid if not set(project.items[k]["needs"]) <= (valid.keys() | ordinary)]
         if not invalid:
             break
         for key in invalid:
@@ -79,8 +87,10 @@ def migrate(project, db, *, setup=False):
     for key, reason in rejected.items():
         db.execute("UPDATE jobs SET evidence='' WHERE id=?", (key,))
         event(db, key, "pending", reason)
-    if setup:
-        for key, summary in valid.items():
+    for key, summary in valid.items():
+        if setup:
             db.execute("UPDATE jobs SET evidence='baseline.json' WHERE id=?", (key,))
             event(db, key, "verified", f"Imported evidence: {summary}")
+        if not meta(db, f"fresh:{key}"):
+            accept(project, db, key)
     return len(valid)

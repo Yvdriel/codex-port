@@ -66,6 +66,13 @@ def validate(tasks, checks, root):
         pending = {k: deps - ready for k, deps in pending.items() if k not in ready}
 
 
+def validate_inputs(spec, root):
+    paths = spec.get("inputs", [])
+    require(isinstance(paths, list), "Expected an input path list")
+    for path in paths:
+        target(root, path)
+
+
 class Project:
     def __init__(self, root):
         self.root = root.resolve()
@@ -96,6 +103,7 @@ class Project:
             if "unavailable_exit" in check:
                 code = check["unavailable_exit"]
                 require(type(code) is int and 1 <= code <= 125, f"Invalid unavailable_exit for {key}")
+            validate_inputs(check, self.root)
             argv = check["argv"]
             require(isinstance(argv, list) and argv and all(isinstance(s, str) for s in argv)
                     and isinstance(check["pass"], str) and check["pass"].strip()
@@ -106,12 +114,14 @@ class Project:
         from .verification import validate as validate_verification
         validate_verification(self)
         for item in self.tasks:
+            validate_inputs(item, self.root)
             for name in item["files"]:
                 require(not any(name in check["argv"] for check in self.checks.values()),
                         f"Check program must remain outside editable scope: {name}")
 
     def initialize(self):
         from .baseline import migrate
+        from .freshness import migrate_jobs, refresh
 
         self.local.mkdir(mode=0o700, exist_ok=True)
         ignore = self.base / ".gitignore"
@@ -133,15 +143,17 @@ class Project:
             if old == self.version:
                 if meta(db, "phase") == "ready":
                     migrate(self, db)
+                    refresh(self, db)
                 return
-            require(not old or meta(db, "phase") in ("ready", "complete", "blocked", "paused"),
+            require(not old or meta(db, "phase") in ("ready", "complete", "blocked", "paused", "failed"),
                     "Pause and reconcile the existing run before changing the plan")
             require(not (self.local / "integration.json").exists(), "Unresolved integration")
-            db.execute("DELETE FROM jobs")
-            db.executemany("INSERT INTO jobs(id,status) VALUES (?, 'pending')", [(k,) for k in self.items])
+            migrate_jobs(self, db, old)
             put(db, "version", self.version)
-            count = migrate(self, db, setup=True)
-            event(db, "", "ready", f"Imported {count} of {len(self.tasks)} verified cases.")
+            migrate(self, db, setup=True)
+            refresh(self, db)
+            count = db.execute("SELECT COUNT(*) FROM jobs WHERE status='verified'").fetchone()[0]
+            event(db, "", "ready", f"Retained {count} of {len(self.tasks)} verified cases.")
 
     def connect(self, create=False, readonly=False):
         if not create:
