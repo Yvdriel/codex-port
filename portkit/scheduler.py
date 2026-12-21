@@ -2,14 +2,25 @@
 import asyncio
 import json
 import time
+from random import uniform
 from contextlib import AsyncExitStack, asynccontextmanager
 from uuid import uuid4
 
-from . import implementation, verification as v
+from . import freshness, implementation, progress, verification as v
 from .baseline import migrate
 from .integration import EvidenceUnavailable, apply, atomic, check, hashes, lease_name, reconcile
 from .project import Project, event, meta, put, require
 from .worker import run_worker
+
+
+class PrerequisiteChanged(Exception):
+    """Another writer invalidated a prerequisite while this proposal waited."""
+
+
+class CheckFailure(ValueError):
+    def __init__(self, key, exc):
+        self.control = key
+        super().__init__(str(exc))
 
 
 class UnfinishedIntegration(Exception):
@@ -28,6 +39,7 @@ class Scheduler:
         self.active = {}
         self.preparing = set()
         self.prepared = set()
+        self.trial_files = ()
         self.gates = {t["evidence_gate"]: t for t in project.tasks if "evidence_gate" in t}
 
     def timestamps(self):
@@ -43,7 +55,24 @@ class Scheduler:
 
     def record(self, key, status, message):
         with self.db:
+            if key and status == "verified":
+                if not self.ready(self.p.items[key]):
+                    event(self.db, key, "pending", "Prerequisite changed during verification")
+                    return
+                freshness.accept(self.p, self.db, key)
+            if key and status in ("evidence", "blocked"):
+                progress.parked(self, key)
             event(self.db, key, status, message)
+
+    def ready(self, task):
+        return all(self.db.execute("SELECT status FROM jobs WHERE id=?", (key,)).fetchone()[0]
+                   == "verified" for key in task["needs"])
+
+    def recheck_inputs(self, previous=()):
+        rows = {r["id"]: r for r in self.db.execute("SELECT * FROM jobs")}
+        done = {k for k, row in rows.items() if row["status"] == "verified"}
+        with self.db:
+            return progress.reconsider(self, rows, done, previous)
 
     def start(self, mode):
         phase = meta(self.db, "phase")
@@ -52,23 +81,13 @@ class Scheduler:
         reconcile(self.p)
         with self.db:
             migrate(self.p, self.db)
-            if mode == "resume":
-                paused = self.db.execute("""SELECT id FROM jobs
-                                            WHERE status IN ('blocked','retry','evidence','replan')""")
-                for key, in paused.fetchall():
-                    data = v.state(self.p, self.db, key)
-                    if data:
-                        data.pop("actions", None)
-                        data.pop("reconsidered", None)
-                        data["round"] = 0
-                        if data.get("plan", {}).get("blocker"):
-                            data.pop("plan")
-                        put(self.db, v.state_key(self.p, key), json.dumps(data))
-                self.db.execute("""UPDATE jobs SET status='pending', failures=0, retry=0
-                                   WHERE status IN ('blocked','retry','evidence','replan')""")
-            for row in self.db.execute("SELECT id FROM jobs WHERE status IN ('working','checking','planning','reviewing')").fetchall():
+            previous = {r[0] for r in self.db.execute("SELECT id FROM jobs WHERE status='verified'")}
+            freshness.refresh(self.p, self.db)
+            for row in self.db.execute("SELECT id FROM jobs WHERE status IN ('working','checking','planning','reviewing','integrating')").fetchall():
                 event(self.db, row[0], "pending", "Recovered incomplete attempt. Recheck first.")
+            put(self.db, "sessions", "0")
             event(self.db, "", "running", mode)
+        self.recheck_inputs(previous)
 
     def fail(self, key, error, permanent=False):
         note = str(error) or type(error).__name__
@@ -79,11 +98,12 @@ class Scheduler:
             if not permanent and n >= 3 and not quota and self.p.config.get("verification") \
                     and self.p.items[key]["files"] and not v.state(self.p, self.db, key).get("actions"):
                 event(self.db, key, "replan", note)
-            elif permanent or (n >= 3 and not quota):
+            elif permanent or n >= (6 if quota else 3):
+                progress.parked(self, key)
                 event(self.db, key, "blocked", note)
             else:
                 delay = min(3600, (60 if quota else 2) * 2 ** min(n - 1, 6))
-                self.db.execute("UPDATE jobs SET retry=? WHERE id=?", (time.time() + delay, key))
+                self.db.execute("UPDATE jobs SET retry=? WHERE id=?", (time.time() + delay * uniform(0.75, 1), key))
                 event(self.db, key, "retry", note)
 
     @asynccontextmanager
@@ -105,10 +125,35 @@ class Scheduler:
                 if journal.exists():
                     raise UnfinishedIntegration("Unfinished integration. Inspect integration.json")
 
+    @asynccontextmanager
+    async def trial(self, task, folder, before, result, *, early=False):
+        """Keep provisional changes isolated until their required checks finish."""
+        key = task["id"]
+        self.record(key, "integrating", "Proposal ready. Waiting for exclusive integration.")
+        async with self.writing():
+            if not early and not self.ready(task):
+                raise PrerequisiteChanged
+            after = apply(self.p, task, before, result, folder, trial=True)
+            require(after, "Empty implementation")
+            try:
+                self.record(key, "checking", result["summary"])
+                self.trial_files = tuple(after)
+                yield after
+                self.guard()
+                require(hashes(self.p, after) == after, "Concurrent implementation change")
+                with self.db:
+                    freshness.refresh(self.p, self.db, changed=after)
+                (self.p.local / "integration.json").unlink()
+            except BaseException:
+                reconcile(self.p)
+                raise
+            finally:
+                self.trial_files = ()
+
     async def run_check(self, key, folder, **kwargs):
         async with self.lanes[lease_name(self.p, key)]:
             self.guard()
-            return await check(self.p, key, folder, **kwargs)
+            return await check(self.p, key, folder, changed=self.trial_files, **kwargs)
 
     async def control(self, key, folder):
         try:
@@ -122,7 +167,10 @@ class Scheduler:
         folder.mkdir(parents=True, exist_ok=False)
         for key in task["checks"]:
             self.guard()
-            await self.control(key, folder)
+            try:
+                await self.control(key, folder)
+            except ValueError as exc:
+                raise CheckFailure(key, exc) from exc
 
     async def investigate(self, task, folder, request):
         while True:
@@ -197,8 +245,9 @@ class Scheduler:
                     number += 1
                     await self.investigate(task, folder, request)
                     continue
-                except ValueError as exc:
+                except CheckFailure as exc:
                     self.guard()
+                    failed_control = exc.control
                     discrepancy = str(exc)
                     break
                 self.guard()
@@ -225,12 +274,34 @@ class Scheduler:
                 else:
                     self.fail(key, result["summary"], permanent=True)
                 return
-            async with self.writing():
-                apply(self.p, task, before, result, folder)
-                self.record(key, "checking", result["summary"])
-                await self.verify(task, folder / "checks")
-                self.guard()
-                self.record(key, "verified", result["summary"])
+            if not self.ready(task):
+                self.record(key, "pending", "Prerequisite changed during repair")
+                return
+            deferred = None
+            async with self.trial(task, folder, before, result):
+                checks = folder / "checks"
+                checks.mkdir()
+                if self.build_check and self.build_check not in task["checks"]:
+                    await self.run_check(self.build_check, checks)
+                # A later missing proof is distinct from a failed regression.
+                # Retain an edit only after the originally failing check passed.
+                failed_at = task["checks"].index(failed_control)
+                for index, control in enumerate(task["checks"]):
+                    try:
+                        await self.control(control, checks)
+                    except (EvidenceUnavailable, v.Request) as request:
+                        if isinstance(request, v.Request) and request.context.get("failure"):
+                            raise ValueError(request.context["failure"]) from request
+                        if index < failed_at or (
+                                control == failed_control and isinstance(request, EvidenceUnavailable)):
+                            raise
+                        deferred = request
+                        break
+            if deferred:
+                raise deferred
+            self.record(key, "verified", result["summary"])
+        except PrerequisiteChanged:
+            self.record(key, "pending", "Prerequisite changed while waiting for integration")
         except v.Request:
             # A change unlocked another stage. Recheck outside the writer lease.
             self.record(key, "pending", "Implementation changed. Reassess coverage.")
@@ -297,11 +368,11 @@ class Scheduler:
                         return
                     continue
                 claimed = {f.casefold() for k in self.active for f in self.p.items[k]["files"]}
-                waiting = False
                 # Reserve room for evidence and regular repairs while independent
                 # builders use disjoint scopes. Never relax readiness for acceptance.
                 candidates = implementation.candidates(self, rows, done)
-                early = {t["id"] for t in candidates}
+                waiting = bool(self.delayed_builds)
+                early = {t["id"] for t in candidates} | self.delayed_builds
                 for item in candidates:
                     if len(self.active) >= self.p.pool or len(self.building) >= max(1, self.p.pool * 3 // 4):
                         break
@@ -349,10 +420,13 @@ class Scheduler:
                                        return_when=asyncio.FIRST_COMPLETED)
                 elif waiting:
                     await asyncio.sleep(0.5)
-                elif v.reconsider(self, rows, done):
+                elif self.recheck_inputs():
                     continue
                 else:
-                    self.record("", "blocked", "No runnable case. Inspect missing evidence and blocked prerequisites.")
+                    gaps = sum(row["status"] == "evidence" for row in rows.values())
+                    pending = sum(row["status"] == "pending" for row in rows.values())
+                    self.record("", "blocked", f"No runnable case. {gaps} need evidence, "
+                                f"{pending} await prerequisites. See task notes.")
                     return
         finally:
             for task in self.active.values():
@@ -370,6 +444,10 @@ async def execute(project, db, mode, worker=run_worker, *, build_check=None):
     try:
         while not task.done():
             (project.local / "heartbeat").touch()
+            count = str(len(project.worker_sessions))
+            if meta(db, "sessions") != count:
+                with db:
+                    put(db, "sessions", count)
             if project.stop.exists():
                 task.cancel()
                 break
@@ -379,6 +457,9 @@ async def execute(project, db, mode, worker=run_worker, *, build_check=None):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         scheduler.record("", "paused", "Run interrupted")
-    except Exception as error:
+    except UnfinishedIntegration as error:
         scheduler.record("", "blocked", error)
+        raise
+    except Exception as error:
+        scheduler.record("", "failed", error)
         raise

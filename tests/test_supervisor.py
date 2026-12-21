@@ -40,6 +40,7 @@ game = "Fixture"
 goal = "Offline"
 [checks.one]
 argv = [{json.dumps(sys.executable)}, "offline.py"]
+inputs = ["fixed"]
 pass = "PASS"
 timeout = 30
 """)
@@ -66,6 +67,8 @@ timeout = 30
                 finally:
                     client.close()
                 self.assertEqual(data["phase"], "blocked")
+                self.assertEqual((data["sessions"], data["checks"], data["ready"]), (0, [], 0))
+                self.assertIsNotNone(data["heartbeat"])
                 self.assertEqual(data["events"][0]["status"], "blocked")
                 (self.root / "fixed").touch()
                 result = subprocess.run([*command, "resume", "--background"], cwd=self.root,

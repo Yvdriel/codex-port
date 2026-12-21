@@ -76,6 +76,7 @@ def validate_inputs(spec, root):
 class Project:
     def __init__(self, root):
         self.root = root.resolve()
+        self.worker_sessions = set()
         self.base = self.root / ".port"
         self.local = self.base / "local"
         self.db = self.local / "state.sqlite"
@@ -202,7 +203,26 @@ def snapshot(project, db):
             task["verification"] = dict(round=data.get("round", 0), report=data.get("report", ""),
                 approved=bool(data.get("approved")), actions=data.get("actions", []),
                 steps=[step["goal"] for step in data.get("plan", {}).get("steps", [])])
+    phase = meta(db, "phase")
+    active = phase in ("running", "checking")
+    checks = []
+    for name in ("check.json", "offline-check.json"):
+        try:
+            lease = json.loads((project.local / name).read_text())
+            if lease.get("pid"):
+                checks.append(lease["check"])
+        except (OSError, ValueError, KeyError, AttributeError):
+            pass  # The scheduler can acquire or release a lane during this read.
+    try:
+        heartbeat = (project.local / "heartbeat").stat().st_mtime
+    except FileNotFoundError:
+        heartbeat = None
+    last = db.execute("SELECT at FROM events WHERE status='verified' ORDER BY seq DESC LIMIT 1").fetchone()
+    ready = sum(rows[t["id"]]["status"] == "pending" and
+                all(rows[k]["status"] == "verified" for k in t["needs"]) for t in project.tasks)
     return {"game": project.config["game"], "goal": project.config["goal"],
-            "phase": meta(db, "phase"), "dashboard": meta(db, "dashboard"), "workers": project.pool,
+            "heartbeat": heartbeat, "last_verified": last[0] if last else None, "ready": ready,
+            "sessions": int(meta(db, "sessions") or 0) if active else 0, "checks": checks,
+            "phase": phase, "dashboard": meta(db, "dashboard"), "workers": project.pool,
             "tasks": [dict(t, **{k: v for k, v in rows[t["id"]].items() if k != "id"})
                       for t in project.tasks], "events": events}

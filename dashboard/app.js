@@ -20,15 +20,20 @@ function render(data) {
   const tokens = tasks.reduce((sum, task) => sum + task.tokens, 0);
   byId("progress").max = tasks.length;
   byId("progress").value = count("verified");
+  const when = seconds => new Date(seconds * 1000).toLocaleString();
   byId("stats").textContent = [
     count("verified") + " / " + tasks.length + " verified",
     tasks.filter(t => t.implementation?.applied).length + " build-ahead changes applied",
-    count("pending") + " pending", count("integrating") + " integrating",
+    count("pending") + " pending", data.ready + " prerequisites met",
+    data.sessions + " Codex sessions", count("integrating") + " awaiting integration",
     count("planning") + " planning", count("reviewing") + " reviewing",
-    count("working") + " working", count("checking") + " checking",
+    count("working") + " implementing", data.checks.length + " check lanes occupied",
+    Math.max(0, count("checking") - data.checks.length) + " awaiting checks",
     count("evidence") + " need evidence", count("blocked") + " blocked", count("retry") + " retrying",
-    tokens.toLocaleString() + " reported tokens"
-  ].join("   ·   ");
+    tokens.toLocaleString() + " reported tokens",
+    data.last_verified && "Last verified " + when(data.last_verified),
+    data.heartbeat && "Scheduler heartbeat " + when(data.heartbeat)
+  ].filter(Boolean).join("   ·   ");
   const expanded = new Set([...document.querySelectorAll("details[open]")].map(d => d.dataset.id));
   const groups = new Map();
   byId("tasks").replaceChildren();

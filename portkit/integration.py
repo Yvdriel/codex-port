@@ -130,12 +130,15 @@ class EvidenceUnavailable(Exception):
     """The check cannot compare this case until a reference is available."""
 
 
-async def check(project, key, folder, *, spec_path=None):
+async def check(project, key, folder, *, spec_path=None, changed=()):
     spec = project.checks[key]
     log = folder / (digest(key.encode())[:16] + ".log")
     lease = project.local / lease_name(project, key)
     require(not lease.exists(), "Outstanding check. Reconcile before continuing.")
     env = {**os.environ, "CODEX_PORT_CHECK": key, "CODEX_PORT_LEASE": lease.name}
+    env.pop("CODEX_PORT_CHANGED_FILES", None)
+    if changed:
+        env["CODEX_PORT_CHANGED_FILES"] = json.dumps(sorted(changed))
     env.pop("CODEX_PORT_SPEC", None)
     if spec_path is not None:
         env["CODEX_PORT_SPEC"] = str(spec_path)

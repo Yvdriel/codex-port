@@ -1,10 +1,13 @@
 """An optional, bounded implementation pass. Never records verification."""
 import asyncio
 import json
+from random import uniform
+import time
 from uuid import uuid4
 
-from .integration import EvidenceUnavailable, apply, atomic, hashes, reconcile
-from .project import event, meta, put, require
+from .integration import EvidenceUnavailable, atomic, hashes
+from .progress import inputs
+from .project import event, meta, put
 from .verification import state
 
 
@@ -13,30 +16,31 @@ def marker(s, key):
 
 
 def candidates(s, rows, done):
+    s.delayed_builds = set()
     if not s.build_check:
         return []
-    ready = [t for t in s.p.tasks if rows[t["id"]]["status"] == "pending"
-             and t["files"] and t.get("evidence_gate") and t.get("missing_marker", "").strip()
-             and not t.get("external_evidence") and not meta(s.db, marker(s, t["id"]))]
+    ready = []
+    for task in s.p.tasks:
+        key = task["id"]
+        if (key in s.active or rows[key]["status"] != "pending" or not task["files"]
+                or not task.get("evidence_gate") or not task.get("missing_marker", "").strip()
+                or task.get("external_evidence")):
+            continue
+        saved = json.loads(meta(s.db, marker(s, key)) or "{}")
+        if saved and saved.get("outcome") != "retry":
+            continue
+        if saved.get("retry_at", 0) > time.time():
+            s.delayed_builds.add(key)
+            continue
+        ready.append(task)
     return sorted(ready, key=lambda t: len(set(t["needs"]) - done))
 
 
 async def integrate(s, task, folder, before, result):
-    async with s.writing():
-        after = apply(s.p, task, before, result, folder, trial=True)
-        require(after, "Empty implementation")
-        journal = s.p.local / "integration.json"
-        try:
-            s.record(task["id"], "checking", f"Testing implementation · {s.build_check}")
-            for key in dict.fromkeys([s.build_check, *task["checks"][:-1]]):
-                if key in s.p.config["verification"]["controls"]:
-                    await s.run_check(key, folder)
-            s.guard()
-            require(hashes(s.p, after) == after, "Concurrent implementation change")
-        except BaseException:
-            reconcile(s.p)
-            raise
-        journal.unlink()
+    async with s.trial(task, folder, before, result, early=True):
+        for key in dict.fromkeys([s.build_check, *task["checks"][:-1]]):
+            if key in s.p.config["verification"]["controls"]:
+                await s.run_check(key, folder)
 
 
 async def build(s, task):
@@ -55,10 +59,23 @@ async def build(s, task):
                          (total-used, data.get("model"), key))
         used = total
 
-    def finish(note, applied=False):
+    saved = json.loads(meta(s.db, marker(s, key)) or "{}")
+    attempts = saved.get("attempts", 0) + 1
+    done = {r[0] for r in s.db.execute("SELECT id FROM jobs WHERE status='verified'")}
+    stamp = inputs(s.p, task, done, extra=[s.build_check])
+
+    def finish(note, outcome="deferred"):
+        retry_at = 0
+        if outcome == "retry":
+            if attempts >= 3:
+                outcome = "exhausted"
+            else:
+                retry_at = time.time() + uniform(1.5, 2) * 2 ** (attempts - 1)
         with s.db:
             put(s.db, marker(s, key), json.dumps(dict(path=str(folder.relative_to(s.p.local)),
-                                                     applied=applied, summary=note[:1200])))
+                applied=outcome == "applied", summary=note[:1200], inputs=stamp,
+                available=sorted(done.intersection(task["needs"])),
+                outcome=outcome, attempts=attempts, retry_at=retry_at)))
             event(s.db, key, "pending", note)
 
     s.record(key, "checking", "Checking for existing proof before implementation")
@@ -71,7 +88,7 @@ async def build(s, task):
                 finish(str(gap))
                 return
         else:
-            finish("Existing proof. Awaiting normal checks.")
+            finish("Existing proof. Awaiting normal checks.", "proof")
             return
         before = hashes(s.p, task["files"])
         prior = state(s.p, s.db, key).get("note", "")
@@ -82,9 +99,10 @@ async def build(s, task):
         s.guard()
         atomic(folder / "result.json", json.dumps(result).encode())
         if result["outcome"] == "blocked" or not result["edits"]:
-            finish(result["summary"])
+            finish(result["summary"], "declined")
             return
         await integrate(s, task, folder, before, result)
-        finish("Offline checks passed. Awaiting verification. " + result["summary"], True)
+        finish("Offline checks passed. Awaiting verification. " + result["summary"], "applied")
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, TimeoutError, EvidenceUnavailable) as exc:
-        finish(f"Implementation deferred: {exc or type(exc).__name__}")
+        transient = isinstance(exc, (TimeoutError, RuntimeError, ConnectionError))
+        finish(f"Implementation deferred: {exc or type(exc).__name__}", "retry" if transient else "failed")
