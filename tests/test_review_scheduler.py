@@ -148,6 +148,31 @@ class LoanTests(Base):
         self.assertEqual(saved["lent"], ["counter.txt"])
         self.assertEqual(Scheduler(f.p, f.db).scope("a"), ["a.txt"])
 
+    def test_file_lent_by_a_diagnosis_waits_for_its_active_owner(self):
+        f = self.f
+        f.p.config["verification"] = {"lookahead": 0}
+        f.p.tasks[0]["files"] = []
+        f.p.checks["owner"] = f.p.checks["counter"]
+        editing, overlap, roles = set(), [], []
+
+        def granted():
+            return f.db.execute("SELECT 1 FROM events WHERE task='a' AND note LIKE '%Lent for one repair%'").fetchone()
+
+        async def worker(p, task, *args):
+            roles.append((task["id"], task.get("assignment", "implementation")))
+            if "assignment" in task:
+                return dict(summary="The counter lives in b", actions=["Set it"], handoff=["counter.txt"])
+            overlap.extend(editing)
+            editing.add(task["id"])
+            while task["id"] == "b" and not granted() and "a" not in editing:
+                await asyncio.sleep(0.02)
+            editing.remove(task["id"])
+            return FIX
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", worker), 15))
+        self.assertEqual(overlap, [])
+        self.assertEqual(meta(f.db, "phase"), "complete")
+        self.assertEqual(sorted(roles), [("a", "triage"), ("b", "implementation")])
+
     def test_later_repair_of_a_case_without_files_locates_its_source_again(self):
         f = self.f
         f.p.config["verification"] = {"lookahead": 0}

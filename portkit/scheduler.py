@@ -497,9 +497,11 @@ class Scheduler:
                     return
                 with self.db:
                     self.db.execute("UPDATE jobs SET failures=0, retry=0 WHERE id=?", (key,))
-                row = self.db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
                 if lent := [name for name in self.scope(key) if name not in task["files"]]:
-                    task = dict(task, files=self.scope(key), borrowed=lent)
+                    # Their owner may be at work. The queue claims the files before the repair starts.
+                    self.record(key, "pending", f"Diagnosis needs {', '.join(lent)}. Lent for one repair.")
+                    return
+                row = self.db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
             number = 0
             while True:
                 try:
