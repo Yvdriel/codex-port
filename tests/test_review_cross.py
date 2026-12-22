@@ -407,6 +407,45 @@ class RewrittenInputTests(Base):
             s.progressed()
         self.assertTrue(self.woken(s, "x", True, "out/6.txt"))
 
+    def record(self, name):
+        folder = self.f.p.local / "references" / "load" / name
+        folder.mkdir(parents=True)
+        (folder / "hashes.json").write_text(json.dumps(name))
+
+    def sharing(self):
+        """Parked case b waits for the same captures as case a."""
+        s = self.parked()
+        for key in "ab":
+            self.f.p.items[key]["capture_sources"] = ["load"]
+        self.assertTrue(self.woken(s, "check", True))
+        return s
+
+    def test_capture_added_between_checks_wakes_although_another_case_starts_reading_it(self):
+        s = self.sharing()
+
+        async def start():
+            progress.observe(s, "a")
+
+        async def check():
+            with progress.checking(s, False):
+                await asyncio.create_task(start())
+        for name in ("one", "two", "three"):
+            s.observed.pop("a", None)
+            self.record(name)
+            asyncio.run(check())
+            self.assertTrue(self.woken(s, name, False, "unrelated.txt"), name)
+
+    def test_only_repeated_captures_by_a_check_are_discounted(self):
+        s = self.sharing()
+
+        async def check(name):
+            progress.observe(s, "a")
+            with progress.checking(s, True):
+                self.record(name)
+        for name, expected in (("one", True), ("two", False), ("three", False)):
+            asyncio.run(check(name))
+            self.assertEqual(self.woken(s, name, False, "unrelated.txt"), expected, name)
+
 
 class SharedInputTests(Base):
     def test_final_check_hashes_a_shared_input_once_for_all_cases(self):

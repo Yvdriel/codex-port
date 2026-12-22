@@ -91,17 +91,23 @@ def facts(s, key, plan):
     return found
 
 
-def contents(s):
-    """Hash the inputs of every observed case. One case's check may write what another reads."""
-    names = {name for seen in s.observed.values() for name in seen["facts"] if isinstance(name, str)}
+def files(cases):
+    return {name for seen in cases for name in seen["facts"] if isinstance(name, str)}
+
+
+def watched(s):
+    """The inputs of every observed case. One case's check may write what another reads."""
+    return files(s.observed.values()), {
+        pattern for key, seen in s.observed.items()
+        for task in (s.p.items[key], *(s.p.items[need] for need in s.p.items[key]["needs"]))
+        for pattern in freshness.patterns(s.p, task, controls(s, key, seen["plan"]))}
+
+
+def contents(s, names, globs):
     # Files a check just created are in no case's facts yet. Only a pattern can match them.
     freshness.forget()
-    globs = {pattern for key, seen in s.observed.items()
-             for task in (s.p.items[key], *(s.p.items[need] for need in s.p.items[key]["needs"]))
-             for pattern in freshness.patterns(s.p, task, controls(s, key, seen["plan"]))}
-    names.update(freshness.expand(s.p.root, globs))
     found = {}
-    for name in names:
+    for name in names.union(freshness.expand(s.p.root, globs)):
         try:
             found[name] = freshness.file_hash(s.p.root / name)
         except OSError:
@@ -148,12 +154,15 @@ def checking(s, live):
         if name.startswith(LOCAL + "comparisons/"):
             return not name.endswith("/review.json")  # A signature comes from outside.
         return live and not name.startswith(LOCAL + "recheck/")
-    before = contents(s)
+    # Other cases may start during the check. What they read is not new because of that.
+    cases, (names, globs) = current(s), watched(s)
+    before = contents(s, names, globs)
     try:
         with own(s, private_facts, mine):
             yield
     finally:
-        after = contents(s)
+        # own() just added the captures this check recorded to the facts of its case.
+        after = contents(s, names | files(seen for _, seen in cases), globs)
         for name in before.keys() | after.keys():
             if before.get(name) != after.get(name):
                 s.generated[name] = after.get(name)
