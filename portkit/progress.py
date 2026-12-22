@@ -245,6 +245,11 @@ def reconsider(s, rows, done, previous=()):
                 continue
             del s.held[key]
             s.moves.pop(key, None)
+        if key in s.limited and s.limited[key] != signal(p, key):
+            # Someone settled the conflict. The case gets new repairs without a new launch.
+            del s.limited[key]
+            s.repaired.pop(key, None)
+            s.mark()
         task = p.items[key]
         build = f"build:{p.version}:{key}"
         mark = json.loads(meta(db, build) or "{}") if s.build_check else {}

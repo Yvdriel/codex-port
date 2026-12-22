@@ -186,7 +186,7 @@ class InputsDuringCheckTests(Base):
         s = self.scheduler("data.txt", "data.txt")
         self.assertEqual(self.attempt(s)["status"], "pending")
         with s.db:
-            s.progressed()
+            s.progressed("verified:b")
         self.assertEqual(self.attempt(s)["status"], "verified")
 
     def test_own_retained_repair_starts_a_new_count(self):
@@ -460,7 +460,7 @@ class RewrittenInputTests(Base):
         self.assertTrue(self.woken(s, "edit two", False))
         self.assertFalse(self.woken(s, "check three", True))
         with s.db:
-            s.progressed()
+            s.progressed("verified:a")
         self.assertTrue(self.woken(s, "check four", True))
 
 

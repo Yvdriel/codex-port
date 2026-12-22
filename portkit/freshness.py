@@ -266,7 +266,7 @@ def migrate_jobs(project, db, old):
     current = {key: contract(project, task) for key, task in project.items.items()}
     previous = json.loads(meta(db, "contracts") or "{}")
     jobs = {row["id"]: dict(row) for row in db.execute("SELECT * FROM jobs")}
-    moved = 0
+    moved, kept = 0, set()
     for key in jobs.keys() - current.keys():
         put(db, f"retired:{key}", json.dumps(jobs[key]))
         moved -= jobs[key]["tokens"]
@@ -279,6 +279,8 @@ def migrate_jobs(project, db, old):
                        (key, past.get("attempt", 0), past.get("tokens", 0)))
             moved += past.get("tokens", 0)
         keep = key in jobs and previous.get(key) == stamp
+        if keep:
+            kept.add(key)
         for kind in ("verify", "build", "wait", "gap"):
             new = f"{kind}:{project.version}:{key}"
             # A user may revert a profile to an older version.
@@ -292,10 +294,15 @@ def migrate_jobs(project, db, old):
         for kind in ("verify", "build", "wait", "gap"):
             db.execute("DELETE FROM meta WHERE key GLOB ? AND key NOT GLOB ?",
                        (f"{kind}:*:*", f"{kind}:{project.version}:*"))
-    if moved and (saved := json.loads(meta(db, "progress") or "{}")):
+    if saved := json.loads(meta(db, "progress") or "{}"):
         # Retired and restored cases change the total without spending anything.
         for name in {"tokens", "launch"} & saved.keys():
             saved[name] += moved
+        # A new or changed case starts its repairs and its stall budget afresh.
+        if "counted" in saved:
+            saved["counted"] = [step for step in saved["counted"] if step.partition(":")[2] in kept]
+        if "repaired" in saved:
+            saved["repaired"] = {key: counts for key, counts in saved["repaired"].items() if key in kept}
         put(db, "progress", json.dumps(saved))
     put(db, "contracts", json.dumps(current))
 

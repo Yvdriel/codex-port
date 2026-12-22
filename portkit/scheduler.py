@@ -15,6 +15,7 @@ from .worker import run_worker
 
 
 GUARD_SECONDS = 120  # After this, a trial starts no more checks of other cases. Their cases only reopen.
+REPAIRS, TOTAL_REPAIRS = 2, 12  # Retained repairs per launch, of one check or experiment and of one case.
 
 
 class PrerequisiteChanged(Exception):
@@ -132,6 +133,9 @@ class Scheduler:
         self.prepared = set()
         self.trial_files = ()
         self.ran = set()  # Checks that passed on the files of the current trial.
+        self.counted = set()  # Cases whose first retained repair or first verification reset the stall budget.
+        self.repaired = {}  # Per case, the retained repairs of each check or experiment in this launch.
+        self.limited = {}  # Per case parked at a repair limit, the recheck signal it saw.
         self.excused = set()  # Case and broken check pairs that already cost no failure once.
         self.closing = False
         self.gates = {t["evidence_gate"]: t for t in project.tasks if "evidence_gate" in t}
@@ -179,17 +183,30 @@ class Scheduler:
         self.progress_at = saved.get("at")
         if mode == "recover" and "launch" in saved:
             self.launch_tokens, self.progress_tokens = saved["launch"], saved["tokens"]
+            self.counted, self.repaired = set(saved.get("counted", ())), saved.get("repaired", {})
         self.mark()
 
     def mark(self):
         put(self.db, "progress", json.dumps(dict(at=self.progress_at, tokens=self.progress_tokens,
-                                                 launch=self.launch_tokens)))
+                                                 launch=self.launch_tokens, counted=sorted(self.counted),
+                                                 repaired=self.repaired)))
 
-    def progressed(self):
-        """A verified case or a retained repair. Planning alone is not progress."""
-        self.progress_tokens, self.progress_at = self.spent(), time.time()
+    def progressed(self, step):
+        """A verified case or a retained repair. Only the first of each per case resets the stall budget."""
         self.reopened.clear()
+        if step not in self.counted:
+            self.counted.add(step)
+            self.progress_tokens, self.progress_at = self.spent(), time.time()
         self.mark()
+
+    def repair_limit(self, key, control):
+        """Why another repair of this check is no use. Cases that undo each other never settle by editing."""
+        counts = self.repaired.get(key, {})
+        if (n := counts.get(control, 0)) >= REPAIRS:
+            return f"fails again after {n} retained repairs"
+        if (n := sum(counts.values())) >= TOTAL_REPAIRS:
+            return f"fails after {n} retained repairs of this case"
+        return ""
 
     def overspent(self):
         total, stall = self.limits
@@ -198,8 +215,8 @@ class Scheduler:
             return f"Token budget reached. This launch reported {now - self.launch_tokens:,} tokens " \
                    f"(budget.tokens = {total:,})."
         if stall and now - self.progress_tokens >= stall:
-            return f"Stalled. {now - self.progress_tokens:,} tokens reported since the last verified case " \
-                   f"or retained repair (budget.stall_tokens = {stall:,})."
+            return f"Stalled. {now - self.progress_tokens:,} tokens reported since a case last reached its " \
+                   f"first verification or first retained repair (budget.stall_tokens = {stall:,})."
         return ""
 
     async def ask(self, task, failures, last, folder, report):
@@ -290,7 +307,7 @@ class Scheduler:
                 freshness.accept(self.p, self.db, key, stamp)
                 self.db.execute("DELETE FROM meta WHERE key=?", (f"gap:{self.p.version}:{key}",))
                 self.available(key)
-                self.progressed()
+                self.progressed(f"verified:{key}")
             if key and status in ("evidence", "blocked"):
                 self.park(key, status, message)
                 return
@@ -391,8 +408,8 @@ class Scheduler:
                     raise UnfinishedIntegration("Unfinished integration. Inspect integration.json")
 
     @asynccontextmanager
-    async def trial(self, task, folder, before, result, *, early=False):
-        """Keep provisional changes isolated until their required checks finish."""
+    async def trial(self, task, folder, before, result, fixes, *, early=False):
+        """Keep provisional changes isolated until their required checks finish. Fixes names what failed."""
         key = task["id"]
         self.record(key, "integrating", "Proposal ready. Waiting for exclusive integration.")
         async with self.writing():
@@ -422,7 +439,9 @@ class Scheduler:
                         put(self.db, v.state_key(self.p, key), json.dumps(data))
                     self.moves.pop(key, None)
                     self.regressed.clear()
-                    self.progressed()
+                    counts = self.repaired.setdefault(key, {})
+                    counts[fixes] = counts.get(fixes, 0) + 1
+                    self.progressed(f"repair:{key}")
                 (self.p.local / "integration.json").unlink()
             except BaseException as exc:
                 with progress.own(self):
@@ -519,7 +538,9 @@ class Scheduler:
             names.update(name for name in item["checks"] if owner or name not in references)
             for name in names - never:
                 cases.setdefault(name, set()).add(key)
-                queue.add((name in references, not owner, -self.unlocks[key], key, name))
+                # A check that already needed a repair in this launch is the likeliest to be undone again.
+                extra = not owner and name not in self.repaired.get(key, ())
+                queue.add((name in references, extra, -self.unlocks[key], key, name))
         until, tried = time.monotonic() + GUARD_SECONDS, set()
         for _, extra, _, _, name in sorted(queue):
             if name in self.ran or name in tried or extra and time.monotonic() >= until:
@@ -642,10 +663,19 @@ class Scheduler:
                 v.save(self.p, self.db, key, data)
                 self.record(key, "pending", f"Check fails and the case owns no source. Locating it. {discrepancy}")
                 return
+            data = v.state(self.p, self.db, key)
+            fixes, steps = failed_control, data.get("plan", {}).get("steps", ())
+            if fixes == task.get("evidence_gate") and 0 < data.get("repair", 0) <= len(steps):
+                fixes += ":" + v.step_id(steps[data["repair"] - 1])  # Each experiment may need its own repair.
+            if limit := self.repair_limit(key, fixes):
+                self.limited[key] = self.signals.get(key)
+                self.fail(key, f"{failed_control} {limit}. Another case may need the opposite. Settle the conflict, "
+                          f"then write a new .port/local/recheck/{key}. {discrepancy}",
+                          permanent=True, kind="conflict")
+                return
             before = hashes(self.p, task["files"])
             self.record(key, "working", discrepancy)
             prior = row["note"] + "\n" + discrepancy[-1800:]
-            data = v.state(self.p, self.db, key)
             brief = task
             if data.get("actions"):
                 brief = dict(task, repair_steps=data["actions"], role="lead")
@@ -678,7 +708,7 @@ class Scheduler:
                 return
             await v.inspect(self, task, before, result, discrepancy, folder)
             deferred = None
-            async with self.trial(task, folder, before, result):
+            async with self.trial(task, folder, before, result, fixes):
                 checks = folder / "checks"
                 checks.mkdir()
                 if self.build_check and self.build_check not in task["checks"]:

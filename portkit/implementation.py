@@ -22,7 +22,7 @@ def candidates(s, rows, done):
     for task in s.p.tasks:
         key = task["id"]
         if (key in s.active or rows[key]["status"] != "pending" or not task["files"]
-                or task.get("external_evidence")):
+                or task.get("external_evidence") or s.repair_limit(key, s.build_check)):
             continue
         if task.get("evidence_gate"):
             if not task.get("missing_marker", "").strip():
@@ -40,7 +40,7 @@ def candidates(s, rows, done):
 
 
 async def integrate(s, task, folder, before, result):
-    async with s.trial(task, folder, before, result, early=True):
+    async with s.trial(task, folder, before, result, s.build_check, early=True):
         if task.get("evidence_gate"):
             for key in dict.fromkeys([s.build_check, *task["checks"][:-1]]):
                 if key in s.p.config["verification"]["controls"]:

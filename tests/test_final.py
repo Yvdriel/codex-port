@@ -198,7 +198,7 @@ class FinalTests(FinalBase):
         async def repair():
             result = dict(outcome="proposed", summary="Repair", edits=[dict(path="a.txt", old="", new="fixed")])
             folder = self.f.p.local / "runs" / "repair"
-            async with self.s.trial(self.f.p.items["a"], folder, {"a.txt": None}, result):
+            async with self.s.trial(self.f.p.items["a"], folder, {"a.txt": None}, result, "a"):
                 pass
 
         asyncio.run(repair())
