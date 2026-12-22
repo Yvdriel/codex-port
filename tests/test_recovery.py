@@ -76,6 +76,9 @@ class Recovery(unittest.TestCase):
                 asyncio.run(s.ask(f.p.items["a"], 0, "", f.p.local, None))
             elif how == "failure":
                 s.fail("a", ValueError("counter"))
+                # Parking also clears the count, so check that the case is not parked here.
+                row = f.state()["tasks"][0]
+                self.assertEqual((row["status"], row["failures"]), ("retry", 1))
             else:
                 s.record("a", how, "Done")
         with patch("portkit.scheduler.time.time", return_value=100), \
