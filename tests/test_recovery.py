@@ -46,6 +46,50 @@ class Recovery(unittest.TestCase):
             s.fail("a", RuntimeError("429"))
             self.assertEqual(f.state()["tasks"][0]["status"], "blocked")
 
+    def test_quota_errors_do_not_use_up_repairs(self):
+        f = self.fixture()
+        f.p.config["verification"] = {"lookahead": 0}
+        seen = []
+
+        async def worker(p, task, failures, *args):
+            seen.append(failures)
+            if len(seen) < 4:
+                raise RuntimeError("429 usage limit")
+            return dict(outcome="proposed", summary="Wrong",
+                        edits=[dict(path="counter.txt", old="0", new="2")])
+        s = Scheduler(f.p, f.db, worker)
+        for n in range(1, 5):
+            asyncio.run(s.attempt(f.p.items["a"], f.db.execute("SELECT * FROM jobs WHERE id='a'").fetchone()))
+            row = f.state()["tasks"][0]
+            self.assertEqual((row["status"], row["failures"]), ("retry", n // 4))
+        self.assertEqual(seen, [0, 0, 0, 0])
+
+    def test_quota_count_ends_with_a_turn_a_failure_parking_or_a_pass(self):
+        f = self.fixture()
+
+        async def worker(*args):
+            return {}
+        s = Scheduler(f.p, f.db, worker)
+
+        def finish(how):
+            if how == "turn":
+                asyncio.run(s.ask(f.p.items["a"], 0, "", f.p.local, None))
+            elif how == "failure":
+                s.fail("a", ValueError("counter"))
+            else:
+                s.record("a", how, "Done")
+        with patch("portkit.scheduler.time.time", return_value=100), \
+                patch("portkit.scheduler.uniform", return_value=1):
+            for how in ("turn", "failure", "blocked", "evidence", "verified"):
+                with self.subTest(how=how):
+                    for _ in range(5):
+                        s.fail("a", RuntimeError("429"))
+                    finish(how)
+                    s.fail("a", RuntimeError("429"))
+                    row = f.state()["tasks"][0]
+                    self.assertEqual((row["status"], row["retry"]), ("retry", 160))
+                    s.outages.clear()
+
     def test_locked_init_repairs_stale_phase_after_plan_edit(self):
         for phase in ("running", "checking"):
             f = self.fixture()
@@ -77,7 +121,9 @@ class Recovery(unittest.TestCase):
                 row = f.db.execute("SELECT * FROM jobs").fetchone()
                 asyncio.run(s.attempt(f.task, row))
                 row = f.db.execute("SELECT * FROM jobs").fetchone()
-                self.assertEqual(row["failures"], n)
+                quota = isinstance(error, RuntimeError)
+                self.assertEqual(row["failures"], 0 if quota else n)
+                self.assertEqual(s.outages.get("demo", 0), n if quota and n < attempts else 0)
                 self.assertEqual(row["status"], "retry" if n < attempts else "blocked")
             self.assertEqual(calls, [("triage", "mismatch")] * attempts)
 

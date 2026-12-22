@@ -102,6 +102,7 @@ class Scheduler:
         self.observed = {}  # Per case, the inputs its current attempt started from.
         self.generated = {}  # Per input, the content a check last wrote.
         self.reopened = {}  # Per case, the check output that reopened it since the last progress.
+        self.outages = {}  # Per case, consecutive quota errors. They say nothing about the case itself.
         self.preparing = set()
         self.prepared = set()
         self.trial_files = ()
@@ -177,7 +178,9 @@ class Scheduler:
             if reason := self.overspent():
                 raise Halted(reason)
             async with asyncio.timeout(self.p.timeout):
-                return await self.worker(self.p, task, failures, last, folder, report)
+                answer = await self.worker(self.p, task, failures, last, folder, report)
+            self.outages.pop(task["id"], None)
+            return answer
 
     def scope(self, key):
         """Own files plus any lent for one repair."""
@@ -231,6 +234,7 @@ class Scheduler:
             v.gap("evidence" if status == "evidence" else "repair", message)]
         put(self.db, f"gap:{self.p.version}:{key}", json.dumps(gaps))
         event(self.db, key, status, message)
+        self.outages.pop(key, None)
 
     def record(self, key, status, message):
         with self.db:
@@ -241,6 +245,7 @@ class Scheduler:
                 self.release(key)
                 freshness.accept(self.p, self.db, key)
                 self.db.execute("DELETE FROM meta WHERE key=?", (f"gap:{self.p.version}:{key}",))
+                self.outages.pop(key, None)
                 self.progressed()
             if key and status in ("evidence", "blocked"):
                 self.park(key, status, message)
@@ -283,8 +288,13 @@ class Scheduler:
         quota = isinstance(error, RuntimeError) and any(
             x in note.lower() for x in ("rate limit", "usage limit", "429", "quota"))
         with self.db:
-            self.db.execute("UPDATE jobs SET failures=failures+1 WHERE id=?", (key,))
+            if quota:
+                self.outages[key] = self.outages.get(key, 0) + 1
+            else:
+                self.outages.pop(key, None)
+                self.db.execute("UPDATE jobs SET failures=failures+1 WHERE id=?", (key,))
             n, stage = self.db.execute("SELECT failures,status FROM jobs WHERE id=?", (key,)).fetchone()
+            n = self.outages.get(key, n)
             # A planner or reviewer outage is not an implementation failure.
             if not permanent and not triage and stage not in ("planning", "reviewing") \
                     and n >= 3 and not quota and self.p.config.get("verification") \
