@@ -286,6 +286,16 @@ class PassingOutputTests(Base):
         asyncio.run(asyncio.wait_for(execute(f.p, f.db, "resume", None), 15))
         self.assertEqual(meta(f.db, "phase"), "complete")
 
+    def test_signal_written_during_the_last_check_is_not_lost(self):
+        f = self.finish("signal, runs = Path('.port/local/recheck/a'), Path('.port/local/runs.txt')\n"
+                        "if not signal.exists(): Path('build.bin').write_text(str(os.getpid()))\n"
+                        "with runs.open('a') as out: out.write('x')\n"
+                        "if runs.read_text() == 'xxx':\n"
+                        "    signal.parent.mkdir(exist_ok=True)\n"
+                        "    signal.write_text('Stopped the tool that rewrote it')\n",
+                        ("counter.txt", "build.bin"))
+        self.assertEqual(meta(f.db, "phase"), "complete")
+
     def test_moving_source_that_already_reopened_a_case_is_rechecked_at_the_next_launch(self):
         f = self.fixture(test_port.TestProject)
         (f.root / "counter.txt").write_text("1")

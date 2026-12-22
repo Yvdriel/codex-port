@@ -106,6 +106,7 @@ class Scheduler:
         self.judged = {}  # Per case, the tracked inputs its current check batch started from.
         self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs.
         self.held = {}  # Per case parked for moving inputs, the recheck signal it saw. Only a new one reopens it.
+        self.signals = {}  # Per case, the recheck signal at the start of its current check batch.
         self.preparing = set()
         self.prepared = set()
         self.trial_files = ()
@@ -270,13 +271,14 @@ class Scheduler:
 
     def hold(self, key):
         """Its own check, or another one, would change the inputs again and reopen it for free."""
-        self.held[key] = progress.signal(self.p, key)
+        self.held[key] = self.signals.get(key)
         # What changes them may be no tracked input. The next launch always checks again.
         put(self.db, f"wait:{self.p.version}:{key}", progress.MOVED)
 
     def judge(self, key, lent=()):
         """Remember what the next checks read. A pass is saved only while that still holds."""
         freshness.forget()
+        self.signals[key] = progress.signal(self.p, key)
         try:
             self.judged[key] = freshness.stamp(self.p, self.db, key, lent)["files"]
         except (OSError, KeyError, ValueError):
