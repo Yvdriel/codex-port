@@ -8,7 +8,7 @@ import test_port
 from test_unblocking import Base
 import test_verification
 from portkit.project import meta, snapshot
-from portkit.scheduler import Scheduler, execute
+from portkit.scheduler import PrerequisiteChanged, Scheduler, execute
 from portkit.verification import save, state
 
 
@@ -117,11 +117,13 @@ class OrdinaryRepairTests(DiffTests):
 
     def test_completed_review_ends_the_reviewer_quota_count(self):
         refused = RuntimeError("429")
-        s = Scheduler(self.f.p, self.f.db, self.worker(edit(), refused, edit("2"), judged(), edit(), refused))
+        s = Scheduler(self.f.p, self.f.db, self.worker(edit(), refused, edit(), judged(), edit(), refused))
         with patch("portkit.scheduler.uniform", return_value=1), \
                 patch("portkit.scheduler.time.time", return_value=100):
             self.assertEqual(self.attempt(s)["retry"], 160)
-            self.assertEqual(self.attempt(s)["failures"], 1)
+            # A failure, parking or verification would clear the count too. End the attempt without one.
+            with patch.object(s, "trial", side_effect=PrerequisiteChanged):
+                self.assertEqual(self.attempt(s)["status"], "pending")
             self.assertEqual(self.attempt(s)["retry"], 160)
 
     def test_approval_covers_only_the_reviewed_base(self):
