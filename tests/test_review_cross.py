@@ -284,6 +284,31 @@ class PassingOutputTests(Base):
         asyncio.run(asyncio.wait_for(execute(f.p, f.db, "resume", None), 15))
         self.assertEqual(meta(f.db, "phase"), "complete")
 
+    def test_moving_source_that_already_reopened_a_case_is_rechecked_at_the_next_launch(self):
+        f = self.fixture(test_port.TestProject)
+        (f.root / "counter.txt").write_text("1")
+        (f.root / "test.py").write_text("import os, sys\nfrom pathlib import Path\n"
+            "if Path('writer.on').exists(): Path('build.bin').write_text(str(os.getpid()))\n"
+            "if not Path('need.txt').exists(): sys.exit(77)\nprint('ONE PASS')\n")
+        f.p.checks["counter"].update(inputs=["need.txt"], unavailable_exit=77)
+        for item in f.p.tasks:
+            item["files"] = ["counter.txt", "build.bin"]
+        for name in ("build.bin", "writer.on"):
+            (f.root / name).write_text("old")
+        s = Scheduler(f.p, f.db, None)
+
+        def attempt():
+            asyncio.run(s.attempt(f.p.items["a"], f.db.execute("SELECT * FROM jobs WHERE id='a'").fetchone()))
+            return f.db.execute("SELECT status FROM jobs WHERE id='a'").fetchone()[0]
+        self.assertEqual(attempt(), "evidence")
+        (f.root / "need.txt").write_text("arrived")
+        self.assertTrue(s.recheck_inputs())
+        self.assertEqual([attempt() for _ in range(3)], ["pending", "pending", "blocked"])
+        self.assertFalse(s.recheck_inputs())
+        (f.root / "writer.on").unlink()  # Not a tracked input, so nothing else shows the change.
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "resume", None), 15))
+        self.assertEqual(meta(f.db, "phase"), "complete")
+
     def test_new_inputs_during_unrelated_checks_all_wake_a_parked_case(self):
         f = self.fixture(test_port.TestProject)
         (f.root / "fix").mkdir()

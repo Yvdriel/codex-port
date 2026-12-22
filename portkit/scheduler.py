@@ -271,6 +271,8 @@ class Scheduler:
     def hold(self, key):
         """Its own check, or another one, would change the inputs again and reopen it for free."""
         self.held[key] = progress.signal(self.p, key)
+        # What changes them may be no tracked input. The next launch always checks again.
+        put(self.db, f"wait:{self.p.version}:{key}", progress.MOVED)
 
     def judge(self, key, lent=()):
         """Remember what the next checks read. A pass is saved only while that still holds."""
