@@ -219,6 +219,14 @@ class EarlyEditTests(DiffTests):
         self.assertEqual(self.reviews[0]["readers"], ["plain"])
         self.assertEqual((self.f.root / "count").read_text(), "1")
 
+    def test_gated_edit_to_a_file_lent_to_an_ungated_case_is_reviewed(self):
+        self.plain("assert Path('count').read_text() == '1'")
+        save(self.f.p, self.f.db, "plain", dict(borrow=["count"]))
+        self.build("demo", edit(path="count"), FAKED)
+        self.assertEqual(self.calls, ["implementation", "diff"])
+        self.assertEqual(self.reviews[0]["readers"], ["plain"])
+        self.untouched("count")
+
     def test_new_file_from_a_gated_case_is_reviewed(self):
         f = self.f
         f.p.items["demo"]["files"].append("src/new.txt")

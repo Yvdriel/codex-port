@@ -611,8 +611,10 @@ def readers(s, task, before, result):
         for other in s.p.tasks:
             if other.get("evidence_gate") or other["id"] == task["id"]:
                 continue
+            # The failing check of a case with an open loan reads the lent files, declared or not.
+            lent = s.borrowed.get(other["id"], ())
             try:
-                reads = new or names & stamp(s.p, s.db, other["id"])["files"].keys()
+                reads = new or names & stamp(s.p, s.db, other["id"], lent)["files"].keys()
             except (OSError, KeyError, ValueError):
                 reads = True  # Unreadable now, so nothing rules it out.
             if reads:
