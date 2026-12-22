@@ -1,14 +1,31 @@
 """Keep a verified verdict only while its declared inputs and prerequisites match."""
 import ast
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from hashlib import file_digest
 import json
 from pathlib import Path
 
-from .project import digest, event, meta, put, target
+from .project import digest, event, is_pattern, meta, put, target
+
+_seen = ContextVar("seen", default=None)
 
 
-@lru_cache(maxsize=2048)
+@contextmanager
+def scan():
+    """Trace each file once for all cases. Nothing outlives the scan, so later edits are seen."""
+    if _seen.get() is not None:
+        yield  # An outer scan already shares its traces.
+        return
+    token = _seen.set({})
+    try:
+        yield
+    finally:
+        _seen.reset(token)
+
+
+@lru_cache(maxsize=16384)
 def _hash(path, identity):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
@@ -17,6 +34,43 @@ def _hash(path, identity):
 def _file_hash(path):
     st = path.stat()
     return _hash(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+
+
+file_hash = _file_hash
+
+
+@lru_cache(maxsize=512)
+def _matches(root, pattern):
+    found = []
+    for path in sorted(root.glob(pattern)):
+        if _local(root, path):
+            try:
+                target(root, path.relative_to(root).as_posix())
+            except ValueError:
+                continue  # Reserved or linked files never count as inputs.
+            found.append(path.relative_to(root).as_posix())
+    return tuple(found)
+
+
+def forget():
+    """Directory listings are cached between writes and scans. Drop them after either."""
+    _matches.cache_clear()
+
+
+def expand(root, names):
+    """Inputs may be patterns such as src/**/*.rs for languages without import tracing."""
+    for name in names:
+        if is_pattern(root, name):
+            yield from _matches(root, name)
+        else:
+            yield name
+
+
+def patterns(project, task, checks=()):
+    names = set(task.get("inputs", []))
+    for key in set(task["checks"]) | set(checks):
+        names.update(project.checks[key].get("inputs", []))
+    return sorted(name for name in names if is_pattern(project.root, name))
 
 
 @lru_cache(maxsize=512)
@@ -51,49 +105,68 @@ def _local(root, path):
         return False  # A command argument may contain a long inline program.
 
 
+def _trace(root, name, entries):
+    """Hash one file and name the local modules it imports."""
+    path = target(root, name)
+    if not path.exists():
+        return None, ()
+    value = _file_hash(path)
+    if path.suffix != ".py":
+        return value, ()
+    found = set()
+    for level, module in _imports(path, value):
+        if level > len(path.relative_to(root).parts):
+            continue
+        # Python searches the directory of the script it was started with.
+        parents = (path.parents[level - 1],) if level else {path.parent, root, *entries}
+        for parent in parents:
+            package = parent
+            for part in module.split("."):
+                package /= part
+                for item in (package.with_suffix(".py"), package / "__init__.py"):
+                    if _local(root, item):
+                        found.add(item.relative_to(root).as_posix())
+    return value, found
+
+
 def sources(project, task, checks=()):
     """Track owned paths, declared data, command files and local Python imports."""
     root = project.root
-    todo = set(task["files"]) | set(task.get("inputs", []))
+    todo = set(task["files"]) | set(expand(root, task.get("inputs", [])))
     keys = set(task["checks"]) | set(checks)
     if task.get("evidence_gate"):
         cfg = project.config["verification"]
         if cfg.get("guide"):
             todo.add(cfg["guide"])
-        if cfg.get("runner"):
-            keys.add(cfg["runner"])
+        for tool in ("runner", "prober"):
+            if cfg.get(tool):
+                keys.add(cfg[tool])
+    entries = set()
     for key in keys:
         spec = project.checks[key]
-        todo.update(spec.get("inputs", []))
+        todo.update(expand(root, spec.get("inputs", [])))
         for arg in spec["argv"]:
             if arg.startswith("-") or len(arg) > 1024 or "\x00" in arg:
                 continue
             path = root / arg
             if _local(root, path):
                 todo.add(path.relative_to(root).as_posix())
+                if path.suffix == ".py":
+                    entries.add(path.parent)
+    entries = frozenset(entries)
+    seen = _seen.get()
+    if seen is None:
+        seen = {}
     result = {}
     while todo:
         name = todo.pop()
         if name in result:
             continue
-        path = target(root, name)
-        if not path.exists():
-            result[name] = None
-            continue
-        result[name] = _file_hash(path)
-        if path.suffix != ".py":
-            continue
-        for level, module in _imports(path, result[name]):
-            if level > len(path.relative_to(root).parts):
-                continue
-            parents = (path.parents[level - 1],) if level else (path.parent, root)
-            for parent in parents:
-                package = parent
-                for part in module.split("."):
-                    package /= part
-                    for item in (package.with_suffix(".py"), package / "__init__.py"):
-                        if _local(root, item):
-                            todo.add(item.relative_to(root).as_posix())
+        key = (name, entries) if name.endswith(".py") else name
+        if key not in seen:
+            seen[key] = _trace(root, name, entries)
+        result[name], found = seen[key]
+        todo.update(found)
     return result
 
 
@@ -104,6 +177,9 @@ def contract(p, task):
         names.add(cfg["runner"])
     checks = {name: p.checks[name] for name in names}
     rules = {name: cfg.get(name) for name in ("guide", "runner", "paired_marker")}
+    if cfg.get("prober"):
+        # Only when set, so existing projects keep their verdicts.
+        rules["prober"] = [cfg["prober"], p.checks[cfg["prober"]]]
     return digest(json.dumps([p.config["game"], task, checks, rules], sort_keys=True).encode())
 
 
@@ -114,7 +190,11 @@ def _stamp(project, db, key):
         task = dict(task, inputs=sorted(set(task.get("inputs", [])) | set(inputs)))
     data = json.loads(meta(db, f"verify:{project.version}:{key}") or "{}")
     extra = {c for step in data.get("plan", {}).get("steps", []) for c in step["checks"]}
-    stamp = dict(contract=contract(project, task), files=sources(project, task, extra))
+    # A repair in borrowed source holds only while that source stays the same.
+    judged = dict(task, files=[*task["files"], *data.get("lent", ())])
+    stamp = dict(contract=contract(project, task), files=sources(project, judged, extra))
+    if globs := patterns(project, task, extra):
+        stamp["patterns"] = globs
     if task.get("evidence_gate"):
         folder = project.local / "comparisons" / key
         for name in ("input.bin", "expected.json", "repeat.json", "actual.json", "review.json"):
@@ -132,6 +212,7 @@ def accept(project, db, key):
     put(db, f"fresh:{key}", json.dumps(_stamp(project, db, key), sort_keys=True))
 
 
+@scan()
 def refresh(project, db, changed=None):
     """Recheck all stamps on launch, or only changed inputs after a write."""
     if changed is None:
@@ -149,7 +230,8 @@ def refresh(project, db, changed=None):
                 current = None
             if prior != current:
                 stale[key] = "Verification inputs or requirements changed."
-        elif any(name in prior["files"] and prior["files"][name] != value
+        elif any(prior["files"][name] != value if name in prior["files"] else
+                 name in expand(project.root, prior.get("patterns", ()))
                  for name, value in changed.items()):
             stale[key] = "Verified input edited by another case."
     valid = verified - stale.keys()
@@ -175,8 +257,10 @@ def migrate_jobs(project, db, old):
     current = {key: contract(project, task) for key, task in project.items.items()}
     previous = json.loads(meta(db, "contracts") or "{}")
     jobs = {row["id"]: dict(row) for row in db.execute("SELECT * FROM jobs")}
+    moved = 0
     for key in jobs.keys() - current.keys():
         put(db, f"retired:{key}", json.dumps(jobs[key]))
+        moved -= jobs[key]["tokens"]
         db.execute("DELETE FROM jobs WHERE id=?", (key,))
         db.execute("DELETE FROM meta WHERE key=?", (f"fresh:{key}",))
     for key, stamp in current.items():
@@ -184,8 +268,9 @@ def migrate_jobs(project, db, old):
             past = json.loads(meta(db, f"retired:{key}") or "{}")
             db.execute("INSERT INTO jobs(id,status,attempt,tokens) VALUES (?,'pending',?,?)",
                        (key, past.get("attempt", 0), past.get("tokens", 0)))
+            moved += past.get("tokens", 0)
         keep = key in jobs and previous.get(key) == stamp
-        for kind in ("verify", "build", "wait"):
+        for kind in ("verify", "build", "wait", "gap"):
             new = f"{kind}:{project.version}:{key}"
             # A user may revert a profile to an older version.
             db.execute("DELETE FROM meta WHERE key=?", (new,))
@@ -195,9 +280,14 @@ def migrate_jobs(project, db, old):
             if not keep or jobs[key]["status"] in ("checking", "working", "integrating", "planning", "reviewing"):
                 db.execute("UPDATE jobs SET status='pending', failures=0, retry=0 WHERE id=?", (key,))
     if old and old != project.version:
-        for kind in ("verify", "build", "wait"):
+        for kind in ("verify", "build", "wait", "gap"):
             db.execute("DELETE FROM meta WHERE key GLOB ? AND key NOT GLOB ?",
                        (f"{kind}:*:*", f"{kind}:{project.version}:*"))
+    if moved and (saved := json.loads(meta(db, "progress") or "{}")):
+        # Retired and restored cases change the total without spending anything.
+        for name in {"tokens", "launch"} & saved.keys():
+            saved[name] += moved
+        put(db, "progress", json.dumps(saved))
     put(db, "contracts", json.dumps(current))
 
 

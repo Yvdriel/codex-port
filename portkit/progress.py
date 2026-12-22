@@ -1,19 +1,23 @@
 """Persist the inputs that justify waking a parked case, separately from approval."""
+import asyncio
+from contextlib import contextmanager
 import json
 from hashlib import file_digest
 
 from . import freshness, verification as v
+from .integration import hashes
 from .project import digest, event, meta, put
 
+LOCAL, MOVED = ".port/local/", "2:moved"
 
-def inputs(p, task, done, inventory=None, extra=()):
-    # A missing receipt and an actual receipt must never have the same identity.
+
+def receipts(p, task, captures):
+    """Hash the private files that can settle a case, keyed by their path under .port/local."""
     folder = p.local / "comparisons" / task["id"]
     files = [folder / name for name in ("input.bin", "expected.json", "repeat.json",
                                          "actual.json", "review.json")]
     # Optional per-case signal for prerequisites outside the checkout.
     files.append(p.local / "recheck" / task["id"])
-    captures = v.relevant_inventory(p, task, inventory)
     for pair in captures:
         files.append(p.local / "references" / pair / "hashes.json")
     artifacts = {}
@@ -21,24 +25,185 @@ def inputs(p, task, done, inventory=None, extra=()):
         if path.is_file() and path.resolve() == path:
             with path.open("rb") as stream:
                 artifacts[str(path.relative_to(p.local))] = file_digest(stream, "sha256").hexdigest()
+    return artifacts
+
+
+def recordings(p, entries):
+    """Hash every file of the named captures."""
+    return {str(path.relative_to(p.root)): freshness.file_hash(path)
+            for entry in entries for path in (p.local / "references" / entry).rglob("*")
+            if path.resolve() == path and path.is_file()}
+
+
+def inputs(p, task, done, inventory=None, extra=()):
+    # A missing receipt and an actual receipt must never have the same identity.
+    captures = v.relevant_inventory(p, task, inventory)
+    artifacts = receipts(p, task, captures)
     dependencies = {key: [key in done, freshness.sources(p, p.items[key])] for key in task["needs"]}
     controls = set(extra).union(task.get("references", ()))
     values = [freshness.sources(p, task, controls), dependencies, captures, artifacts]
     return digest(json.dumps(values, sort_keys=True).encode())
 
 
-def waiting_inputs(s, key, done, inventory=None):
+def waiting_inputs(s, key, done, inventory=None, *, legacy=False):
     data = v.state(s.p, s.db, key)
+    task = s.p.items[key]
     controls = {check for step in data.get("plan", {}).get("steps", ())
                 for check in step.get("checks", ()) if check in s.p.checks}
-    return inputs(s.p, s.p.items[key], done, inventory, controls)
+    stamp = inputs(s.p, task, done, inventory, controls)
+    if legacy:
+        return stamp
+    # Wake on everything an approval would hash. A manifest alone misses a replay
+    # outside the named inventory and a raw file restored under an unchanged manifest.
+    captures = v.plan_captures(s.p, task, data.get("plan", {}))
+    captures.update(recordings(s.p, v.relevant_inventory(s.p, task, inventory)))
+    return "2:" + digest(json.dumps([stamp, captures], sort_keys=True).encode())
 
 
+def verified(s):
+    return {r[0] for r in s.db.execute("SELECT id FROM jobs WHERE status='verified'")}
+
+
+def private_facts(s, key, plan):
+    """Receipts and captures. These are the inputs a check may write itself."""
+    p, task = s.p, s.p.items[key]
+    entries = v.relevant_inventory(p, task)
+    found = {**v.plan_captures(p, task, plan), **recordings(p, entries)}
+    found.update({f"{LOCAL}{name}": value for name, value in receipts(p, task, entries).items()})
+    return found
+
+
+def controls(s, key, plan):
+    """The checks a saved plan uses and those a new plan could select."""
+    names = {check for step in plan.get("steps", ()) for check in step.get("checks", ())
+             if check in s.p.checks}
+    return names.union(v.options(s.p, s.p.items[key]) if s.p.items[key].get("evidence_gate") else ())
+
+
+def facts(s, key, plan):
+    """Every input a gap may rest on, including all checks a new plan could select."""
+    p, task, done = s.p, s.p.items[key], verified(s)
+    found = private_facts(s, key, plan)
+    found.update(freshness.sources(p, task, controls(s, key, plan)))
+    for need in task["needs"]:
+        found["need", need] = need in done
+        found.update(freshness.sources(p, p.items[need]))
+    return found
+
+
+def contents(s):
+    """Hash the inputs of every observed case. One case's check may write what another reads."""
+    names = {name for seen in s.observed.values() for name in seen["facts"] if isinstance(name, str)}
+    found = {}
+    for name in names:
+        try:
+            found[name] = freshness.file_hash(s.p.root / name)
+        except OSError:
+            found[name] = None
+    return found
+
+
+def current(s):
+    task = asyncio.current_task()
+    return [(key, seen) for key, seen in s.observed.items() if seen["owner"] is task]
+
+
+def observe(s, *keys):
+    """Remember what the next checks and model turns are about to see."""
+    with freshness.scan():
+        for key in keys:
+            plan = v.state(s.p, s.db, key).get("plan", {})
+            s.observed[key] = dict(owner=asyncio.current_task(), plan=plan, facts=facts(s, key, plan))
+
+
+@contextmanager
+def own(s, read=facts, mine=lambda key, name: True):
+    """A case's own writes are no news to it. Everything else that changed stays news."""
+    cases = current(s)
+    before = [read(s, key, seen["plan"]) for key, seen in cases]
+    try:
+        yield
+    finally:
+        for (key, seen), old in zip(cases, before):
+            new = read(s, key, seen["plan"])
+            for name in old.keys() | new.keys():
+                if old.get(name) == new.get(name) or not mine(key, name):
+                    continue
+                if name in new:
+                    seen["facts"][name] = new[name]
+                else:
+                    seen["facts"].pop(name, None)
+
+
+@contextmanager
+def checking(s, live):
+    """A check may write its case's receipts, and captures if it holds the reference lane."""
+    def mine(key, name):
+        if name.startswith(LOCAL + "comparisons/"):
+            return not name.endswith("/review.json")  # A signature comes from outside.
+        return live and not name.startswith(LOCAL + "recheck/")
+    before = contents(s)
+    try:
+        with own(s, private_facts, mine):
+            yield
+    finally:
+        for name, value in contents(s).items():
+            if name in before and before[name] != value:
+                s.generated[name] = value
+
+
+def news(s, key, now):
+    """Inputs that changed since the case saw them. Check output reopens a case only once.
+
+    Checks may write different content on every run. Without a limit such a case would
+    reopen itself, or two cases each other, until a budget ends the run.
+    """
+    old, spent = s.observed[key]["facts"], s.reopened.setdefault(key, set())
+    moved = {name for name in now.keys() | old.keys() if now.get(name) != old.get(name)}
+    made = {name for name in moved if name in s.generated and s.generated[name] == now.get(name)}
+    fresh = moved - (made & spent)
+    spent.update(made)
+    return fresh
+
+
+@freshness.scan()
 def parked(s, key):
-    done = {r[0] for r in s.db.execute("SELECT id FROM jobs WHERE status='verified'")}
-    put(s.db, f"wait:{s.p.version}:{key}", waiting_inputs(s, key, done))
+    moved = set()
+    if seen := s.observed.get(key):
+        now = facts(s, key, seen["plan"])
+        moved = news(s, key, now)
+        plan = v.state(s.p, s.db, key).get("plan", {})
+        seen.update(plan=plan, facts=now if plan == seen["plan"] else facts(s, key, plan))
+    # A change since the first check of this attempt may have missed the result.
+    # That pin matches no tree, so the case is reconsidered.
+    put(s.db, f"wait:{s.p.version}:{key}", MOVED if moved else waiting_inputs(s, key, verified(s)))
 
 
+def settled(s, key, done, inventory):
+    """A parked case stays parked when only check output that already reopened it changed."""
+    pin, seen = f"wait:{s.p.version}:{key}", s.observed.get(key)
+    if not seen or meta(s.db, pin) in (None, MOVED):
+        return False
+    now = facts(s, key, seen["plan"])
+    if now == seen["facts"] or news(s, key, now):
+        return False
+    seen["facts"] = now
+    put(s.db, pin, waiting_inputs(s, key, done, inventory))
+    return True
+
+
+def unchanged(s, key, done, inventory):
+    """Compare in the format the pin was written in. Upgrade old pins without a wake-up."""
+    pin = f"wait:{s.p.version}:{key}"
+    saved = meta(s.db, pin)
+    now = waiting_inputs(s, key, done, inventory)
+    if saved and not saved.startswith("2:") and saved == waiting_inputs(s, key, done, inventory, legacy=True):
+        put(s.db, pin, now)
+        return True
+    return saved == now
+
+
+@freshness.scan()
 def reconsider(s, rows, done, previous=()):
     """Only revisit changed gaps. Never reset every budget on explicit resume."""
     p, db = s.p, s.db
@@ -51,7 +216,14 @@ def reconsider(s, rows, done, previous=()):
         build = f"build:{p.version}:{key}"
         mark = json.loads(meta(db, build) or "{}") if s.build_check else {}
         retry = False
-        if mark and not mark["applied"]:
+        if mark and mark["applied"]:
+            # A later edit replaced the early one. Until the ordinary path is open,
+            # the old marker must not keep further early work away.
+            if (mark.get("files") and not done.issuperset(task["needs"])
+                    and hashes(p, task["files"]) != mark["files"]):
+                db.execute("DELETE FROM meta WHERE key=?", (build,))
+                retry = True
+        elif mark:
             # A temporary loss of verification is not a new opportunity to build.
             # Remember already available prerequisites across the initial stamp migration.
             if "inputs" not in mark:
@@ -71,8 +243,7 @@ def reconsider(s, rows, done, previous=()):
         if not done.issuperset(task["needs"]):
             continue
         pin = f"wait:{p.version}:{key}"
-        now = waiting_inputs(s, key, done, inventory)
-        if not retry and meta(db, pin) == now:
+        if not retry and (unchanged(s, key, done, inventory) or settled(s, key, done, inventory)):
             continue
         data = v.state(p, db, key)
         if data:

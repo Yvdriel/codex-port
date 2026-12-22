@@ -1,5 +1,4 @@
 """An optional, bounded implementation pass. Never records verification."""
-import asyncio
 import json
 from random import uniform
 import time
@@ -23,9 +22,13 @@ def candidates(s, rows, done):
     for task in s.p.tasks:
         key = task["id"]
         if (key in s.active or rows[key]["status"] != "pending" or not task["files"]
-                or not task.get("evidence_gate") or not task.get("missing_marker", "").strip()
                 or task.get("external_evidence")):
             continue
+        if task.get("evidence_gate"):
+            if not task.get("missing_marker", "").strip():
+                continue
+        elif done.issuperset(task["needs"]):
+            continue  # A ready case without a gate takes the ordinary path.
         saved = json.loads(meta(s.db, marker(s, key)) or "{}")
         if saved and saved.get("outcome") != "retry":
             continue
@@ -33,14 +36,21 @@ def candidates(s, rows, done):
             s.delayed_builds.add(key)
             continue
         ready.append(task)
-    return sorted(ready, key=lambda t: len(set(t["needs"]) - done))
+    return sorted(ready, key=lambda t: (len(set(t["needs"]) - done), -s.unlocks[t["id"]]))
 
 
 async def integrate(s, task, folder, before, result):
     async with s.trial(task, folder, before, result, early=True):
-        for key in dict.fromkeys([s.build_check, *task["checks"][:-1]]):
-            if key in s.p.config["verification"]["controls"]:
-                await s.run_check(key, folder)
+        if task.get("evidence_gate"):
+            for key in dict.fromkeys([s.build_check, *task["checks"][:-1]]):
+                if key in s.p.config["verification"]["controls"]:
+                    await s.run_check(key, folder)
+            return
+        # Without a proof gate the case's own checks are the whole acceptance.
+        trial = folder / "trial"
+        trial.mkdir()
+        for key in dict.fromkeys([s.build_check, *task["checks"]]):
+            await s.run_check(key, trial)
 
 
 async def build(s, task):
@@ -59,6 +69,8 @@ async def build(s, task):
                          (total-used, data.get("model"), key))
         used = total
 
+    from .scheduler import Halted
+
     saved = json.loads(meta(s.db, marker(s, key)) or "{}")
     attempts = saved.get("attempts", 0) + 1
     done = {r[0] for r in s.db.execute("SELECT id FROM jobs WHERE status='verified'")}
@@ -74,28 +86,41 @@ async def build(s, task):
         with s.db:
             put(s.db, marker(s, key), json.dumps(dict(path=str(folder.relative_to(s.p.local)),
                 applied=outcome == "applied", summary=note[:1200], inputs=stamp,
+                files=hashes(s.p, task["files"]) if outcome == "applied" else None,
                 available=sorted(done.intersection(task["needs"])),
                 outcome=outcome, attempts=attempts, retry_at=retry_at)))
             event(s.db, key, "pending", note)
 
     s.record(key, "checking", "Checking for existing proof before implementation")
     try:
+        prior = state(s.p, s.db, key).get("note", "")
         try:
             async with s.readers:
-                await s.run_check(task["evidence_gate"], folder)
+                if gate := task.get("evidence_gate"):
+                    await s.run_check(gate, folder)
+                else:
+                    for control in task["checks"]:
+                        await s.run_check(control, folder)
         except EvidenceUnavailable as gap:
-            if task["missing_marker"] not in str(gap):
+            if not task.get("evidence_gate") or not gap.names(task["missing_marker"]):
                 finish(str(gap))
                 return
+        except ValueError as failure:
+            if task.get("evidence_gate"):
+                raise
+            prior = str(failure)
         else:
             finish("Existing proof. Awaiting normal checks.", "proof")
             return
         before = hashes(s.p, task["files"])
-        prior = state(s.p, s.db, key).get("note", "")
         s.record(key, "working", "Independent implementation · final verification pending")
         brief = dict(task, build_ahead=True)
-        async with asyncio.timeout(s.p.timeout):
-            result = await s.worker(s.p, brief, 0, prior[-1200:], folder, report)
+        try:
+            result = await s.ask(brief, 0, prior[-1200:], folder, report)
+        except Halted as limit:
+            # A spending limit is no verdict on this case. Keep its attempts.
+            s.record(key, "pending", limit)
+            return
         s.guard()
         atomic(folder / "result.json", json.dumps(result).encode())
         if result["outcome"] == "blocked" or not result["edits"]:
@@ -105,4 +130,4 @@ async def build(s, task):
         finish("Offline checks passed. Awaiting verification. " + result["summary"], "applied")
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, TimeoutError, EvidenceUnavailable) as exc:
         transient = isinstance(exc, (TimeoutError, RuntimeError, ConnectionError))
-        finish(f"Implementation deferred: {exc or type(exc).__name__}", "retry" if transient else "failed")
+        finish(f"Implementation deferred: {str(exc) or type(exc).__name__}", "retry" if transient else "failed")

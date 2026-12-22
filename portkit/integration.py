@@ -2,10 +2,11 @@
 import asyncio
 import json
 import os
+import time
 from uuid import uuid4
 
 from .project import digest, require, target
-from .worker import stop_process
+from .worker import stop_process, uninterrupted
 
 
 def atomic(path, data):
@@ -99,8 +100,11 @@ def undo_trial(project, data):
 
 
 def lease_name(project, key):
-    references = project.config.get("verification", {}).get("references", [])
-    return "offline-check.json" if references and key not in references else "check.json"
+    cfg = project.config.get("verification", {})
+    references = cfg.get("references", [])
+    # A prober observes the reference too. It shares that serialized lane.
+    live = key in references or key == cfg.get("prober")
+    return "offline-check.json" if references and not live else "check.json"
 
 
 def reconcile(project):
@@ -110,12 +114,20 @@ def reconcile(project):
             continue
         info = json.loads(lease.read_text())
         require("pid" in info, f"Interrupted check launch. Reconcile {name} before resume.")
-        try:
-            os.killpg(info["pid"], 0)
-        except ProcessLookupError:
-            lease.unlink()
-        else:
-            raise ValueError("An earlier check is still running. Wait for it before resuming.")
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                os.killpg(info["pid"], 0)
+            except ProcessLookupError:
+                lease.unlink()
+                break
+            except PermissionError:
+                # macOS also refuses a group of exiting processes. Those vanish shortly.
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+            else:
+                raise ValueError("An earlier check is still running. Wait for it before resuming.")
     journal = project.local / "integration.json"
     if journal.exists():
         data = json.loads(journal.read_text())
@@ -124,13 +136,63 @@ def reconcile(project):
         journal.unlink()
 
 
+# What a parked case is waiting for. Each kind has a different next action.
+GAP_KINDS = ("capture", "fixture", "permission", "ownership", "runner", "conflict", "environment")
+
+
+def gap(kind, detail, fields=()):
+    return dict(kind=kind, fields=list(fields), detail=" ".join(str(detail).split())[:400])
+
+
 class EvidenceUnavailable(Exception):
     """The check cannot compare this case until a reference is available."""
+
+    def __init__(self, message="", gaps=(), log=None):
+        super().__init__(message)
+        self.gaps = list(gaps)
+        self.log = log
+
+    def names(self, marker):
+        """The message quotes only the end of a log. The marker may come earlier."""
+        if marker in str(self):
+            return True
+        if self.log is None:
+            return False
+        with self.log.open(errors="replace") as stream:
+            return any(marker in line for line in stream)
+
+
+class InvalidInput(ValueError):
+    """The check rejected the experiment it was handed. The game was never measured."""
+
+
+def declared_gaps(lines):
+    """A check may classify its own missing input with PORT_GAP {"kind": ..., "detail": ...}."""
+    found = []
+    for line in lines:
+        if not line.startswith("PORT_GAP "):
+            continue
+        try:
+            item = json.loads(line[9:])
+            fields = item.get("fields", [])
+            if item["kind"] in GAP_KINDS and isinstance(item["detail"], str) and item["detail"].strip() \
+                    and isinstance(fields, list) and all(isinstance(f, str) for f in fields):
+                found.append(gap(item["kind"], item["detail"], fields))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass  # Untrusted output. An unreadable hint is no hint.
+    return found[:8]
+
+
+async def release(proc, lease):
+    if proc is not None:
+        await stop_process(proc)
+    lease.unlink()
 
 
 async def check(project, key, folder, *, spec_path=None, changed=()):
     spec = project.checks[key]
     log = folder / (digest(key.encode())[:16] + ".log")
+    timeout = spec.get("timeout", 300)
     lease = project.local / lease_name(project, key)
     require(not lease.exists(), "Outstanding check. Reconcile before continuing.")
     env = {**os.environ, "CODEX_PORT_CHECK": key, "CODEX_PORT_LEASE": lease.name}
@@ -148,20 +210,29 @@ async def check(project, key, folder, *, spec_path=None, changed=()):
                 env=env,
                 stdout=out, stderr=out, stdin=asyncio.subprocess.DEVNULL, start_new_session=True)
             atomic(lease, json.dumps({"check": key, "pid": proc.pid}).encode())
-            await asyncio.wait_for(proc.wait(), spec.get("timeout", 300))
+            try:
+                await asyncio.wait_for(proc.wait(), timeout)
+            except TimeoutError:
+                raise ValueError(f"{key} timed out after {timeout}s. "
+                                 f"Read {log.relative_to(project.root)}.") from None
         finally:
-            if proc is not None:
-                await stop_process(proc)
-            lease.unlink()
+            await uninterrupted(release(proc, lease))
+    # A substring also matches a diagnostic such as "EXPECTED PASS absent".
+    exact = project.config.get("exact_markers", False)
     with log.open(errors="replace") as stream:
-        matched = any(spec["pass"] in line for line in stream)
+        matched = any(line.strip() == spec["pass"].strip() if exact else spec["pass"] in line
+                      for line in stream)
     if proc.returncode or not matched:
         with log.open("rb") as stream:
             stream.seek(max(0, log.stat().st_size - 900))
             tail = stream.read().decode(errors="replace")
         relative = log.relative_to(project.root)
         if proc.returncode == spec.get("unavailable_exit"):
-            raise EvidenceUnavailable(f"{key} needs evidence ({relative}). {tail}")
+            with log.open(errors="replace") as stream:
+                gaps = declared_gaps(line.rstrip("\n") for line in stream)
+            raise EvidenceUnavailable(f"{key} needs evidence ({relative}). {tail}", gaps, log)
+        if proc.returncode == spec.get("invalid_exit"):
+            raise InvalidInput(f"{key} rejected its input. Read {relative}. {tail}")
         raise ValueError(f"{key} exit={proc.returncode}, expected {spec['pass']!r}. "
                          f"Read {relative} for the first discrepancy. {tail}")
     return log

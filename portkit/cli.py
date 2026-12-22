@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from .project import Project, event, find_root, meta, require, snapshot
+from .project import Project, event, find_root, gaps, meta, require, snapshot
 from .scheduler import UnfinishedIntegration, execute
 from .web import serve
 
@@ -84,8 +84,15 @@ def watch(project, db, mode, handle, options):
         started = time.monotonic()
         child = subprocess.Popen([sys.executable, str(ENTRY), "_schedule", mode, *options],
                                  cwd=project.root, env=child_env, pass_fds=(handle.fileno(),))
+        polled = awake = time.time()
         while child.poll() is None:
-            if time.time() - pulse.stat().st_mtime > 60:
+            # A long gap between polls means this process was suspended, usually
+            # along with the scheduler. Give the heartbeat time to catch up.
+            now = time.time()
+            if now - polled > 10:
+                awake = now
+            polled = now
+            if now - max(awake, pulse.stat().st_mtime) > 60:
                 child.kill()
                 child.wait()
                 break
@@ -134,7 +141,7 @@ def launch(project, db, mode, background, options, detached=False):
         print(url or meta(db, "phase"))
         return
     with ExitStack() as stack:
-        with lock(project, handoff=mode == "resume" and meta(db, "phase") == "blocked") as handle:
+        with lock(project, handoff=mode == "resume") as handle:
             if mode == "resume" and project.stop.exists():
                 project.stop.unlink()
             url = stack.enter_context(serve(project, db))
@@ -158,19 +165,24 @@ def launch(project, db, mode, background, options, detached=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["init", "start", "status", "resume", "pause", "dashboard",
-                                            "_schedule"])
+    parser.add_argument("command", choices=["init", "start", "status", "gaps", "resume", "pause",
+                                            "dashboard", "_schedule"])
     parser.add_argument("mode", nargs="?", choices=["start", "resume", "recover"])
     parser.add_argument("--background", action="store_true")
     parser.add_argument("--_detached", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--build-ahead", metavar="OFFLINE_CHECK",
                         help="Allow independent implementation before final evidence")
+    parser.add_argument("--only", metavar="CASES", help="Work on these comma-separated cases only")
     args = parser.parse_args()
     command = args.command
     options = []
     if args.build_ahead is not None:
         require(command in ("start", "resume", "_schedule"), "Use --build-ahead on start or resume")
         options = ["--build-ahead", args.build_ahead]
+    only = [key for key in (args.only or "").split(",") if key]
+    if args.only is not None:
+        require(only and command in ("start", "resume", "_schedule"), "Use --only CASE on start or resume")
+        options += ["--only", ",".join(only)]
     root = Path.cwd() if command == "init" else find_root(Path.cwd())
     if command == "pause":
         stop = root / ".port/local/STOP"
@@ -179,20 +191,24 @@ def main():
         print("Pause requested")
         return
     p = Project(root)
-    if options:
+    if args.build_ahead is not None:
         require(args.build_ahead in p.config.get("verification", {}).get("controls", []),
                 "Build ahead requires a configured offline control")
+    require(set(only) <= p.items.keys(), "Unknown case in --only")
     if command == "init":
         p.local.mkdir(mode=0o700, exist_ok=True)
-        with lock(p):
+        p.local.chmod(0o700)  # Setup may have created it to hold a baseline.
+        with lock(p, handoff=True):
             p.initialize(locked=True)
         with closing(p.connect(readonly=True)) as db:
             count = db.execute("SELECT COUNT(*) FROM jobs WHERE status='verified'").fetchone()[0]
         print(f"{p.config['game']}: {count}/{len(p.tasks)} cases verified")
         return
-    with closing(p.connect(readonly=command in ("status", "dashboard"))) as db:
+    with closing(p.connect(readonly=command in ("status", "gaps", "dashboard"))) as db:
         if command == "status":
             print(json.dumps(snapshot(p, db), indent=2))
+        elif command == "gaps":
+            print(json.dumps(gaps(p, db), indent=2))
         elif command == "dashboard":
             with serve(p, db, publish=False) as url:
                 print(url, flush=True)
@@ -207,7 +223,7 @@ def main():
                     "Scheduler requires a supervisor")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
-                asyncio.run(execute(p, db, args.mode, build_check=args.build_ahead))
+                asyncio.run(execute(p, db, args.mode, build_check=args.build_ahead, only=only))
             except (ValueError, KeyError, OSError, UnfinishedIntegration):
                 # The supervisor reports the recorded reason once.
                 if meta(db, "phase") == "blocked":

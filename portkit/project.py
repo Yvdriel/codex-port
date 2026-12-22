@@ -34,7 +34,7 @@ def target(root, name):
     path = root / name
     require(not Path(name).is_absolute() and ".." not in Path(name).parts
             and path.resolve() == path and name == path.relative_to(root).as_posix()
-            and all(not x.startswith(".") and x != "AGENTS.md" for x in Path(name).parts),
+            and all(not x.startswith(".") and x.casefold() != "agents.md" for x in Path(name).parts),
             f"Unsafe or reserved path: {name}")
     require(not path.exists() or (path.is_file() and path.stat().st_nlink == 1),
             f"Expected a regular file: {name}")
@@ -67,11 +67,23 @@ def validate(tasks, checks, root):
         pending = {k: deps - ready for k, deps in pending.items() if k not in ready}
 
 
+def is_pattern(root, name):
+    """A name with glob characters is a pattern unless that exact file exists."""
+    return isinstance(name, str) and any(mark in name for mark in "*?[") and not (root / name).is_file()
+
+
 def validate_inputs(spec, root):
     paths = spec.get("inputs", [])
     require(isinstance(paths, list), "Expected an input path list")
     for path in paths:
-        target(root, path)
+        if is_pattern(root, path):
+            parts = Path(path).parts
+            require(not Path(path).is_absolute() and ".." not in parts and "\n" not in path
+                    and not any(part.startswith(".") for part in parts)
+                    and not any(mark in parts[0] for mark in "*?["),
+                    f"Unsafe input pattern: {path}")
+        else:
+            target(root, path)
 
 
 class Project:
@@ -102,11 +114,20 @@ class Project:
         self.timeout = self.config.get("timeout", 600)
         require(type(self.timeout) is int and 1 <= self.pool <= 32 and 1 <= self.timeout <= 7200,
                 "Invalid workers or timeout")
+        budget = self.config.get("budget", {})
+        require(isinstance(budget, dict) and set(budget) <= {"tokens", "stall_tokens"}
+                and all(type(value) is int and value >= 0 for value in budget.values()),
+                "Invalid budget. Use non-negative integers for tokens and stall_tokens")
+        require(type(self.config.get("exact_markers", False)) is bool, "Expected a boolean exact_markers")
         self.checks = self.config["checks"]
         for key, check in self.checks.items():
             if "unavailable_exit" in check:
                 code = check["unavailable_exit"]
                 require(type(code) is int and 1 <= code <= 125, f"Invalid unavailable_exit for {key}")
+            if "invalid_exit" in check:
+                code = check["invalid_exit"]
+                require(type(code) is int and 1 <= code <= 125 and code != check.get("unavailable_exit"),
+                        f"Invalid invalid_exit for {key}")
             validate_inputs(check, self.root)
             argv = check["argv"]
             require(isinstance(argv, list) and argv and all(isinstance(s, str) for s in argv)
@@ -118,10 +139,12 @@ class Project:
         self.items = {t["id"]: t for t in self.tasks}
         from .verification import validate as validate_verification
         validate_verification(self)
+        programs = {str((self.root / arg).resolve()).casefold() for check in self.checks.values()
+                    for arg in check["argv"] if len(arg) <= 1024 and "\x00" not in arg}
         for item in self.tasks:
             validate_inputs(item, self.root)
             for name in item["files"]:
-                require(not any(name in check["argv"] for check in self.checks.values()),
+                require(str(self.root / name).casefold() not in programs,
                         f"Check program must remain outside editable scope: {name}")
 
     def initialize(self, *, locked=False):
@@ -129,6 +152,7 @@ class Project:
         from .freshness import migrate_jobs, refresh
 
         self.local.mkdir(mode=0o700, exist_ok=True)
+        self.local.chmod(0o700)
         ignore = self.base / ".gitignore"
         require(not ignore.is_symlink(), "Invalid ignore file")
         if not ignore.exists() or "/local/" not in ignore.read_text().splitlines():
@@ -210,8 +234,54 @@ def dashboard_url(db):
     return url
 
 
+# What an operator or setup agent does next for each kind of parked case.
+NEXT = {
+    "capture": "Record the named observation with an authorized reference into .port/local/references, then resume. "
+               "With verification.prober set, a planner can request it as a probe.",
+    "fixture": "Add the named input or fixture to the checkout or .port/local, then resume.",
+    "permission": "Grant or refuse the named permission in the profile or project instructions.",
+    "ownership": "Add the named source to this case's files or move the repair to its owner.",
+    "runner": "Extend the experiment runner for this measurement or supply the comparison by hand.",
+    "conflict": "Decide which observation or requirement is correct and record the decision.",
+    "environment": "Repair the local tool or installation the check reported.",
+    "signoff": "Supply the external signoff this case requires.",
+    "exhausted": "Planning or review ran out. Read the saved report, fix the cause, then write .port/local/recheck/<case>.",
+    "repair": "Implementation attempts failed. Read the last attempt before retrying.",
+    "check": "The check fails and the case owns no editable files. Fix the input or assign files.",
+    "evidence": "Supply the evidence named in the note.",
+}
+
+
+def gaps(project, db):
+    """Parked cases with a structured reason, most blocking first."""
+    from .scheduler import downstream
+
+    rows = {r["id"]: r for r in db.execute("SELECT * FROM jobs")}
+    held = downstream(project)
+    prefix = f"gap:{project.version}:"
+    saved = {name[len(prefix):]: json.loads(value) for name, value in
+             db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",))}
+    result = []
+    for task in project.tasks:
+        key = task["id"]
+        if rows[key]["status"] not in ("evidence", "blocked"):
+            continue
+        reasons = saved.get(key) or [dict(kind="evidence", fields=[], detail=rows[key]["note"][:400])]
+        direct = sum(key in other["needs"] and rows[other["id"]]["status"] != "verified" and all(
+            need == key or rows[need]["status"] == "verified" for need in other["needs"])
+            for other in project.tasks)
+        result.append(dict(case=key, status=rows[key]["status"], direct=direct, downstream=held[key],
+                           gaps=[dict(item, next=NEXT.get(item["kind"], NEXT["evidence"])) for item in reasons]))
+    return sorted(result, key=lambda item: (-item["downstream"], -item["direct"]))
+
+
 def snapshot(project, db):
     rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM jobs")}
+    prefix = f"gap:{project.version}:"
+    for name, value in db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",)):
+        task = rows.get(name[len(prefix):])
+        if task is not None and task["status"] in ("evidence", "blocked"):
+            task["gaps"] = json.loads(value)
     events = [dict(r) for r in db.execute("SELECT * FROM events ORDER BY seq DESC LIMIT 40")]
     prefix = f"build:{project.version}:"
     for name, value in db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",)):
@@ -223,6 +293,8 @@ def snapshot(project, db):
             data = json.loads(value)
             task["verification"] = dict(round=data.get("round", 0), report=data.get("report", ""),
                 approved=bool(data.get("approved")), actions=data.get("actions", []),
+                credited=sorted(data.get("credit", {})), borrowed=data.get("borrow", []),
+                captures=data.get("captures", []), probed=data.get("probed", 0),
                 steps=[step["goal"] for step in data.get("plan", {}).get("steps", [])])
     phase = meta(db, "phase")
     active = phase in ("running", "checking")
@@ -241,8 +313,15 @@ def snapshot(project, db):
     last = db.execute("SELECT at FROM events WHERE status='verified' ORDER BY seq DESC LIMIT 1").fetchone()
     ready = sum(rows[t["id"]]["status"] == "pending" and
                 all(rows[k]["status"] == "verified" for k in t["needs"]) for t in project.tasks)
+    # While a scheduler runs, its own queue is the truth. It knows about file
+    # claims, delays and early builds that the stored statuses cannot show.
+    queue = json.loads(meta(db, "queue") or "{}") if active else {}
+    moved = json.loads(meta(db, "progress") or "{}")
+    spent = sum(row["tokens"] for row in rows.values())
     return {"game": project.config["game"], "goal": project.config["goal"],
-            "heartbeat": heartbeat, "last_verified": last[0] if last else None, "ready": ready,
+            "heartbeat": heartbeat, "last_verified": last[0] if last else None,
+            "ready": queue.get("ready", ready), "queue": queue,
+            "last_progress": moved.get("at"), "tokens_since_progress": spent - moved.get("tokens", spent),
             "sessions": int(meta(db, "sessions") or 0) if active else 0, "checks": checks,
             "phase": phase, "dashboard": dashboard_url(db), "workers": project.pool,
             "tasks": [dict(t, **{k: v for k, v in rows[t["id"]].items() if k != "id"})

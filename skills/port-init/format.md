@@ -36,13 +36,13 @@ timeout = 30
 
 List cases in priority order. IDs use lowercase letters, digits, dots, underscores or hyphens and must start with a letter or digit. Each prerequisite must exist. Use only explicit project-relative, non-hidden regular UTF-8 files. New files are allowed. An empty files list means verification only. Use focus for repetitive work, build for implementation and lead for coupled behavior. Use separate files for independent work. Keep checks, policy files and source assets outside all edit lists.
 
-List extra project-relative inputs in `inputs` on a task or check. Include fixtures, build registration files and data loaded dynamically. The scheduler fingerprints owned paths, command files and statically discoverable local Python imports. An input may be absent until supplied. Inputs confer no edit rights.
+List extra project-relative inputs in `inputs` on a task or check. Include fixtures, build registration files and data loaded dynamically. The scheduler fingerprints owned paths, command files and statically discoverable local Python imports. An input may be absent until supplied. Inputs confer no edit rights. An input may be a pattern such as `src/**/*.rs` for sources the scheduler cannot trace, such as Rust modules or assets loaded by name. Patterns are project-relative, start with a literal directory and skip hidden and linked paths. An entry that names an existing file exactly is tracked as that file, even when it contains `*`, `?` or `[`. A new matching file reopens the cases that list the pattern.
 
 During a trial, checks receive `CODEX_PORT_CHANGED_FILES` as a JSON list of changed project paths. Use it to verify that the build includes the proposed files and run relevant behavioral checks. The scheduler clears this variable outside trials.
 
-Each check is an argument array run at the game root. Use no shell interpolation. The process must exit successfully and print the required literal marker on a single line. Avoid commands that can launch a live game unexpectedly. Default to repeatable offline checks. If the owner explicitly authorizes unattended reference measurements, limit the integrator to named commands, use isolated copies and serialize launches. Validate inputs and replay existing captures first. Keep captures private. The scheduler sets `CODEX_PORT_CHECK` to the check name. The lease filename under `.port/local/` is in `CODEX_PORT_LEASE`. Worker processes receive `CODEX_PORT_WORKER=1`. Treat these as routing hints, never authorization.
+Each check is an argument array run at the game root. Use no shell interpolation. The process must exit successfully and print the required literal marker on a single line. Set top-level `exact_markers = true` to require the marker as the whole line. Without it a line that contains the marker passes, so a diagnostic that quotes the marker can pass by mistake. Avoid commands that can launch a live game unexpectedly. Default to repeatable offline checks. If the owner explicitly authorizes unattended reference measurements, limit the integrator to named commands, use isolated copies and serialize launches. Validate inputs and replay existing captures first. Keep captures private. The scheduler sets `CODEX_PORT_CHECK` to the check name. The lease filename under `.port/local/` is in `CODEX_PORT_LEASE`. Worker processes receive `CODEX_PORT_WORKER=1`. Treat these as routing hints, never authorization.
 
-List actionable checks before evidence gates. An optional `unavailable_exit = 77` on a check reserves that exit code for missing or unreliable inputs. Use an integer from 1 to 125. Print the precise gap. A mismatch against a trusted input must use another nonzero code. Missing evidence parks only that case with status `evidence` until relevant inputs change. It never counts as a pass. A failed check with no editable files is blocked without model use.
+List actionable checks before evidence gates. An optional `unavailable_exit = 77` on a check reserves that exit code for missing or unreliable inputs. Use an integer from 1 to 125. Print the precise gap. To classify it, also print one line `PORT_GAP {"kind": "capture", "detail": "what is missing", "fields": ["field"]}`. Kinds are `capture`, `fixture`, `permission`, `ownership`, `runner`, `conflict` and `environment`. A mismatch against a trusted input must use another nonzero code. Missing evidence parks only that case with status `evidence` until relevant inputs change. It never counts as a pass. A failed check with no editable files is blocked without model use, unless verification is enabled and a lead can name the source at fault. An optional `invalid_exit` on the experiment runner reserves another exit code for an experiment the runner rejects before measuring anything. Use it for tests that do not build, lack an assertion or carry a malformed header. Never use it for a failed assertion.
 
 Use explicit positive assertions for every claim. Include equivalence across representative inputs, preserve known good behavior and separately check observable input effects. A smoke test cannot establish full parity. The database and evidence under `.port/local/` stay private.
 
@@ -89,10 +89,10 @@ Add the following fields to one roadmap item. Retain all earlier checks.
 }
 ```
 
-Each gate belongs to one case. A configured missing marker must appear in
-the error when the unavailable exit is returned. Keep stale or damaged
-inputs distinct from a missing receipt. Set `external_evidence` to an
-explanation when the original signoff remains mandatory, as for publication.
+Each gate belongs to one case. A configured missing marker must appear on
+one line of the check's output when the unavailable exit is returned. Keep
+stale or damaged inputs distinct from a missing receipt. Set
+`external_evidence` to an explanation when the original signoff remains mandatory, as for publication.
 
 The planner can select earlier controls on the task, shared offline controls,
 and references listed by both the project and task. Each experiment identifies
@@ -126,6 +126,21 @@ original input, both reference runs and current measurements. Filter
 untrusted output so it cannot produce that marker. Leave this option unset
 for ordinary tests.
 
+An optional `prober` in `[verification]` names a dedicated check that observes
+the reference on request. It runs in the reference lane and reads a JSON file
+from `CODEX_PORT_SPEC` with `id`, `capture`, `goal`, `fields`, `input` and
+`script`. It must validate the script against a fixed read-only grammar, refuse
+anything else with a nonzero exit, repeat the observation, and store agreeing
+results under `.port/local/references/<capture>/<digest>/` with a `hashes.json`
+manifest. Use the unavailable exit when the reference itself is missing.
+Describe the script format in the guide. Configure it only with the owner's
+explicit authorization for unattended reference runs.
+
+An optional top-level `[budget]` table takes `tokens` and `stall_tokens` as
+non-negative integers. `tokens` caps reported tokens per start or resume.
+`stall_tokens` stops model work after that many tokens without a verified
+case or a retained repair. It defaults to 10,000,000. Zero disables either.
+
 The scheduler stores plans, repairs and review references in the local
 database under the plan version. Inspect the report and experiment logs in
 `.port/local/runs/`. A failed review can request a revised plan. Planning is
@@ -139,7 +154,7 @@ stay visible until relevant inputs change. Quota handling is separate. Up to eig
 can prepare direct successors when lookahead is enabled. Prerequisites still
 gate experiments and implementation. Projects can store immutable pairs in
 `.port/local/references/<check>/<input-digest>/` with a `hashes.json` manifest.
-The scheduler considers captures from the case's allowed references and prerequisite cases. List additional reusable capture names in the task's `capture_sources` array. This grants no launch permission. A changed relevant manifest can wake an unresolved case.
+The scheduler considers captures from the case's allowed references and prerequisite cases. List additional reusable capture names in the task's `capture_sources` array. This grants no launch permission. A changed manifest or capture file among them can wake an unresolved case. So can a capture a saved plan step names.
 A reference named `ref.load` matches both `ref.load/<digest>` and
 `load/<digest>`. The planner sees both names in the capture inventory.
 The review fingerprint includes files under both names when a selected

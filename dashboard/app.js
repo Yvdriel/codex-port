@@ -9,6 +9,8 @@ function tag(name, text, state) {
 function render(data) {
   for (const id of ["game", "goal", "phase"]) byId(id).textContent = data[id];
   const tasks = data.tasks;
+  // A supervisor started before an update keeps serving its older snapshot.
+  const checks = data.checks || [];
   const phaseEvent = data.events.find(e => !e.task && e.status === data.phase);
   const reason = byId("reason");
   reason.hidden = !["blocked", "paused", "failed", "recovering"].includes(data.phase);
@@ -24,14 +26,15 @@ function render(data) {
   byId("stats").textContent = [
     count("verified") + " / " + tasks.length + " verified",
     tasks.filter(t => t.implementation?.applied).length + " build-ahead changes applied",
-    count("pending") + " pending", data.ready + " prerequisites met",
-    data.sessions + " Codex sessions", count("integrating") + " awaiting integration",
+    count("pending") + " pending", data.ready != null && data.ready + " prerequisites met",
+    data.sessions != null && data.sessions + " Codex sessions", count("integrating") + " awaiting integration",
     count("planning") + " planning", count("reviewing") + " reviewing",
-    count("working") + " implementing", data.checks.length + " check lanes occupied",
-    Math.max(0, count("checking") - data.checks.length) + " awaiting checks",
+    count("working") + " implementing", checks.length + " check lanes occupied",
+    Math.max(0, count("checking") - checks.length) + " awaiting checks",
     count("evidence") + " need evidence", count("blocked") + " blocked", count("retry") + " retrying",
     tokens.toLocaleString() + " reported tokens",
     data.last_verified && "Last verified " + when(data.last_verified),
+    data.tokens_since_progress != null && data.tokens_since_progress.toLocaleString() + " tokens since last progress",
     data.heartbeat && "Scheduler heartbeat " + when(data.heartbeat)
   ].filter(Boolean).join("   ·   ");
   const expanded = new Set([...document.querySelectorAll("details[open]")].map(d => d.dataset.id));
@@ -56,10 +59,17 @@ function render(data) {
       card.append(tag("p", task.implementation.summary), tag("code", task.implementation.path));
     }
     if (task.verification) {
-      const v = task.verification;
-      card.append(tag("p", "Evidence plan " + v.round + (v.approved ? " · reviewed" : "")));
+      const v = { credited: [], borrowed: [], captures: [], ...task.verification };
+      card.append(tag("p", "Evidence plan " + v.round + (v.approved ? " · reviewed" : "") +
+        (v.credited.length ? " · credited " + v.credited.join(", ") : "") +
+        (v.borrowed.length ? " · lent " + v.borrowed.join(", ") : "") +
+        (v.probed ? " · " + v.captures.length + " captures from " + v.probed + " probes" : "")));
       for (const step of [...v.steps, ...v.actions]) card.append(tag("p", step));
       card.append(tag("code", v.report));
+    }
+    for (const gap of task.gaps || []) {
+      card.append(tag("p", "Needs " + gap.kind + (gap.fields.length ? " for " + gap.fields.join(", ") : "") +
+        " · " + gap.detail));
     }
     card.append(tag("p", task.note), tag("code", task.evidence));
     groups.get(task.milestone).append(card);
