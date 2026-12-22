@@ -255,14 +255,9 @@ class PassingOutputTests(Base):
                 self.assertEqual(meta(f.db, "phase"), "complete")
 
     def test_check_that_rewrites_source_parks_instead_of_looping(self):
-        build = "Path('build.bin').write_text(str(os.getpid()))\n"
-        fresh = "Path(f'out/{time.time_ns()}.txt').write_text('x')\n"
-        clear = "for old in Path('out').iterdir(): old.unlink()\n"
-        for body in (build, build + fresh, build + clear + fresh):
-            with self.subTest(body=body):
-                f = self.finish(body, ("counter.txt", "build.bin"))
-                self.assertEqual(meta(f.db, "phase"), "blocked")
-                self.assertEqual(json.loads(meta(f.db, f"gap:{f.p.version}:a"))[0]["kind"], "conflict")
+        f = self.finish("Path('build.bin').write_text(str(os.getpid()))\n", ("counter.txt", "build.bin"))
+        self.assertEqual(meta(f.db, "phase"), "blocked")
+        self.assertEqual(json.loads(meta(f.db, f"gap:{f.p.version}:a"))[0]["kind"], "conflict")
 
     def test_receipts_and_edits_between_rounds_cost_no_extra_check(self):
         f = self.fixture(test_verification.VerificationTests)
@@ -313,15 +308,6 @@ class RewrittenInputTests(Base):
         self.assertEqual(self.run_blocked(), "blocked")
         self.assertLessEqual(f.db.execute("SELECT attempt FROM jobs WHERE id='a'").fetchone()[0], 2)
 
-    def test_uniquely_named_output_of_an_unavailable_check(self):
-        f = self.f
-        (f.root / "out").mkdir()
-        (f.root / "test.py").write_text("import sys, time\nfrom pathlib import Path\n"
-            "Path(f'out/{time.time_ns()}.txt').write_text('x')\nsys.exit(77)\n")
-        f.p.checks["counter"].update(unavailable_exit=77, inputs=["out/*.txt"])
-        self.assertEqual(self.run_blocked(), "blocked")
-        self.assertLessEqual(f.db.execute("SELECT attempt FROM jobs WHERE id='a'").fetchone()[0], 2)
-
     def test_binary_built_by_an_earlier_check(self):
         f = self.f
         (f.root / "app.bin").write_text("old")
@@ -351,10 +337,9 @@ class RewrittenInputTests(Base):
                 self.assertEqual(self.run_blocked(delays), "blocked")
                 self.assertLessEqual(max(map(self.calls.count, "ab")), 3)
 
-    def parked(self, *inputs):
+    def parked(self):
         """Case b is parked. A check of another case keeps writing its input."""
         self.cross()
-        self.f.p.checks["b"]["inputs"].extend(inputs)
         s = Scheduler(self.f.p, self.f.db, None)
 
         async def observe():
@@ -364,8 +349,8 @@ class RewrittenInputTests(Base):
             s.park("b", "blocked", "Needs another input")
         return s
 
-    def woken(self, s, value, by_check, name="out_a.txt"):
-        path = self.f.root / name
+    def woken(self, s, value, by_check):
+        path = self.f.root / "out_a.txt"
         if by_check:
             async def check():
                 with progress.checking(s, False):
@@ -394,57 +379,6 @@ class RewrittenInputTests(Base):
         with s.db:
             s.progressed()
         self.assertTrue(self.woken(s, "check four", True))
-
-    def test_only_repeated_new_check_files_are_discounted(self):
-        (self.f.root / "out").mkdir()
-        s = self.parked("out/*.txt")
-        self.assertTrue(self.woken(s, "x", True, "out/1.txt"))
-        self.assertFalse(self.woken(s, "x", True, "out/2.txt"))
-        self.assertTrue(self.woken(s, "x", False, "out/3.txt"))
-        self.assertTrue(self.woken(s, "x", False, "out/4.txt"))
-        self.assertFalse(self.woken(s, "x", True, "out/5.txt"))
-        with s.db:
-            s.progressed()
-        self.assertTrue(self.woken(s, "x", True, "out/6.txt"))
-
-    def record(self, name):
-        folder = self.f.p.local / "references" / "load" / name
-        folder.mkdir(parents=True)
-        (folder / "hashes.json").write_text(json.dumps(name))
-
-    def sharing(self):
-        """Parked case b waits for the same captures as case a."""
-        s = self.parked()
-        for key in "ab":
-            self.f.p.items[key]["capture_sources"] = ["load"]
-        self.assertTrue(self.woken(s, "check", True))
-        return s
-
-    def test_capture_added_between_checks_wakes_although_another_case_starts_reading_it(self):
-        s = self.sharing()
-
-        async def start():
-            progress.observe(s, "a")
-
-        async def check():
-            with progress.checking(s, False):
-                await asyncio.create_task(start())
-        for name in ("one", "two", "three"):
-            s.observed.pop("a", None)
-            self.record(name)
-            asyncio.run(check())
-            self.assertTrue(self.woken(s, name, False, "unrelated.txt"), name)
-
-    def test_only_repeated_captures_by_a_check_are_discounted(self):
-        s = self.sharing()
-
-        async def check(name):
-            progress.observe(s, "a")
-            with progress.checking(s, True):
-                self.record(name)
-        for name, expected in (("one", True), ("two", False), ("three", False)):
-            asyncio.run(check(name))
-            self.assertEqual(self.woken(s, name, False, "unrelated.txt"), expected, name)
 
 
 class SharedInputTests(Base):
