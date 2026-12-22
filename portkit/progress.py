@@ -223,6 +223,14 @@ def unchanged(s, key, done, inventory):
     return saved == now
 
 
+def signal(p, key):
+    """What a person last wrote to have this case checked again."""
+    try:
+        return (p.local / "recheck" / key).read_bytes()
+    except OSError:
+        return None
+
+
 @freshness.scan()
 def reconsider(s, rows, done, previous=()):
     """Only revisit changed gaps. Never reset every budget on explicit resume."""
@@ -232,6 +240,11 @@ def reconsider(s, rows, done, previous=()):
     for key, row in rows.items():
         if key in s.active or row["status"] not in ("evidence", "blocked", "pending"):
             continue
+        if key in s.held:
+            if s.held[key] == signal(p, key):
+                continue
+            del s.held[key]
+            s.moves.pop(key, None)
         task = p.items[key]
         build = f"build:{p.version}:{key}"
         mark = json.loads(meta(db, build) or "{}") if s.build_check else {}

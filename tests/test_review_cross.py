@@ -254,10 +254,56 @@ class PassingOutputTests(Base):
                 f = self.finish(body)
                 self.assertEqual(meta(f.db, "phase"), "complete")
 
-    def test_check_that_rewrites_source_parks_instead_of_looping(self):
+    def test_check_that_keeps_moving_inputs_parks_instead_of_looping(self):
+        build = "Path('build.bin').write_text(str(os.getpid()))\n"
+        fresh = "Path(f'out/{time.time_ns()}.txt').write_text('open')\n"
+        clear = "for old in Path('out').iterdir(): old.unlink()\n"
+        close = "for old in sorted(Path('out').iterdir())[-1:]: old.write_text('closed')\n"
+        both = ("counter.txt", "build.bin")
+        for body, files in ((build, both), (build + fresh, both), (build + clear + fresh, both),
+                            (close + fresh, ("counter.txt",))):
+            with self.subTest(body=body):
+                f = self.finish(body, files)
+                self.assertEqual(meta(f.db, "phase"), "blocked")
+                self.assertEqual(json.loads(meta(f.db, f"gap:{f.p.version}:a"))[0]["kind"], "conflict")
+
+    def test_moving_inputs_hold_a_case_until_a_signal_or_the_next_launch(self):
         f = self.finish("Path('build.bin').write_text(str(os.getpid()))\n", ("counter.txt", "build.bin"))
-        self.assertEqual(meta(f.db, "phase"), "blocked")
-        self.assertEqual(json.loads(meta(f.db, f"gap:{f.p.version}:a"))[0]["kind"], "conflict")
+        (f.root / "test.py").write_text("print('ONE PASS')\n")
+        s = Scheduler(f.p, f.db, None)
+        with f.db:
+            s.hold("a")
+        self.assertFalse(s.recheck_inputs())
+        signal_file = f.p.local / "recheck/a"
+        signal_file.parent.mkdir(exist_ok=True)
+        signal_file.write_text("The check no longer rewrites its source")
+        self.assertTrue(s.recheck_inputs())
+        self.assertNotIn("a", s.moves)
+        with f.db:
+            event(f.db, "a", "blocked", "Again")
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "resume", None), 15))
+        self.assertEqual(meta(f.db, "phase"), "complete")
+
+    def test_new_inputs_during_unrelated_checks_all_wake_a_parked_case(self):
+        f = self.fixture(test_port.TestProject)
+        (f.root / "fix").mkdir()
+        (f.root / "need.py").write_text("import sys\nfrom pathlib import Path\n"
+            "if len(list(Path('fix').glob('*.json'))) < 2: sys.exit(77)\nprint('ONE PASS')\n")
+        f.p.checks["b"] = dict(f.p.checks["counter"], argv=[sys.executable, "need.py"],
+                               inputs=["fix/*.json"], unavailable_exit=77)
+        f.p.items["b"].update(needs=[], checks=["b"])
+        s = Scheduler(f.p, f.db, None)
+        row = f.db.execute("SELECT * FROM jobs WHERE id='b'").fetchone()
+        asyncio.run(s.attempt(f.p.items["b"], row))
+
+        async def unrelated(name):
+            with progress.checking(s, False):
+                (f.root / f"fix/{name}.json").write_text(name)
+        for name in ("one", "two"):
+            asyncio.run(unrelated(name))
+            self.assertTrue(s.recheck_inputs(), name)
+            asyncio.run(s.attempt(f.p.items["b"], f.db.execute("SELECT * FROM jobs WHERE id='b'").fetchone()))
+        self.assertEqual(f.db.execute("SELECT status FROM jobs WHERE id='b'").fetchone()[0], "verified")
 
     def test_receipts_and_edits_between_rounds_cost_no_extra_check(self):
         f = self.fixture(test_verification.VerificationTests)

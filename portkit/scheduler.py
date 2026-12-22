@@ -105,6 +105,7 @@ class Scheduler:
         self.outages = {}  # Per case, consecutive quota errors. They say nothing about the case itself.
         self.judged = {}  # Per case, the tracked inputs its current check batch started from.
         self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs.
+        self.held = {}  # Per case parked for moving inputs, the recheck signal it saw. Only a new one reopens it.
         self.preparing = set()
         self.prepared = set()
         self.trial_files = ()
@@ -251,8 +252,10 @@ class Scheduler:
                     if self.moves[key][0] < 3:
                         event(self.db, key, "pending", f"{note}. Recheck.")
                     else:
-                        note = f"{note}. Repeated {self.moves[key][0]} times."
+                        note = (f"{note}. Repeated {self.moves[key][0]} times. "
+                                f"Stop what changes them, then resume or write .port/local/recheck/{key}.")
                         self.park(key, "blocked", note, [v.gap("conflict", note)])
+                        self.hold(key)
                     return
                 self.moves.pop(key, None)
                 self.release(key)
@@ -264,6 +267,10 @@ class Scheduler:
                 self.park(key, status, message)
                 return
             event(self.db, key, status, message)
+
+    def hold(self, key):
+        """Its own check, or another one, would change the inputs again and reopen it for free."""
+        self.held[key] = progress.signal(self.p, key)
 
     def judge(self, key, lent=()):
         """Remember what the next checks read. A pass is saved only while that still holds."""
