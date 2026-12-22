@@ -94,6 +94,12 @@ def facts(s, key, plan):
 def contents(s):
     """Hash the inputs of every observed case. One case's check may write what another reads."""
     names = {name for seen in s.observed.values() for name in seen["facts"] if isinstance(name, str)}
+    # Files a check just created are in no case's facts yet. Only a pattern can match them.
+    freshness.forget()
+    globs = {pattern for key, seen in s.observed.items()
+             for task in (s.p.items[key], *(s.p.items[need] for need in s.p.items[key]["needs"]))
+             for pattern in freshness.patterns(s.p, task, controls(s, key, seen["plan"]))}
+    names.update(freshness.expand(s.p.root, globs))
     found = {}
     for name in names:
         try:
@@ -147,9 +153,15 @@ def checking(s, live):
         with own(s, private_facts, mine):
             yield
     finally:
-        for name, value in contents(s).items():
-            if name in before and before[name] != value:
-                s.generated[name] = value
+        after = contents(s)
+        for name in before.keys() | after.keys():
+            if before.get(name) != after.get(name):
+                s.generated[name] = after.get(name)
+
+
+def slot(name, before, now):
+    """A check may name its output differently on every run. Files that come and go count as one."""
+    return name if name in before and name in now else ""
 
 
 def news(s, key, now):
@@ -160,9 +172,10 @@ def news(s, key, now):
     """
     old, spent = s.observed[key]["facts"], s.reopened.setdefault(key, set())
     moved = {name for name in now.keys() | old.keys() if now.get(name) != old.get(name)}
-    made = {name for name in moved if name in s.generated and s.generated[name] == now.get(name)}
-    fresh = moved - (made & spent)
-    spent.update(made)
+    made = {name: slot(name, old, now) for name in moved
+            if name in s.generated and s.generated[name] == now.get(name)}
+    fresh = {name for name in moved if name not in made or made[name] not in spent}
+    spent.update(made.values())
     return fresh
 
 
@@ -176,8 +189,7 @@ def unseen(s, key, before, now):
     moved = {name for name in before.keys() | now.keys() if before.get(name) != now.get(name)
              and (not name.startswith(receipt) or name.endswith("/review.json"))}
     source = moved.intersection(name for task in s.p.tasks for name in task["files"])
-    # A check may name its output differently on every run. Files that come and go count as one.
-    output = {name if name in before and name in now else "" for name in moved - source}
+    output = {slot(name, before, now) for name in moved - source}
     seen = s.moves.setdefault(key, [0, set()])
     if not source and output <= seen[1]:
         return set()

@@ -255,9 +255,14 @@ class PassingOutputTests(Base):
                 self.assertEqual(meta(f.db, "phase"), "complete")
 
     def test_check_that_rewrites_source_parks_instead_of_looping(self):
-        f = self.finish("Path('build.bin').write_text(str(os.getpid()))\n", ("counter.txt", "build.bin"))
-        self.assertEqual(meta(f.db, "phase"), "blocked")
-        self.assertEqual(json.loads(meta(f.db, f"gap:{f.p.version}:a"))[0]["kind"], "conflict")
+        build = "Path('build.bin').write_text(str(os.getpid()))\n"
+        fresh = "Path(f'out/{time.time_ns()}.txt').write_text('x')\n"
+        clear = "for old in Path('out').iterdir(): old.unlink()\n"
+        for body in (build, build + fresh, build + clear + fresh):
+            with self.subTest(body=body):
+                f = self.finish(body, ("counter.txt", "build.bin"))
+                self.assertEqual(meta(f.db, "phase"), "blocked")
+                self.assertEqual(json.loads(meta(f.db, f"gap:{f.p.version}:a"))[0]["kind"], "conflict")
 
     def test_receipts_and_edits_between_rounds_cost_no_extra_check(self):
         f = self.fixture(test_verification.VerificationTests)
@@ -308,6 +313,15 @@ class RewrittenInputTests(Base):
         self.assertEqual(self.run_blocked(), "blocked")
         self.assertLessEqual(f.db.execute("SELECT attempt FROM jobs WHERE id='a'").fetchone()[0], 2)
 
+    def test_uniquely_named_output_of_an_unavailable_check(self):
+        f = self.f
+        (f.root / "out").mkdir()
+        (f.root / "test.py").write_text("import sys, time\nfrom pathlib import Path\n"
+            "Path(f'out/{time.time_ns()}.txt').write_text('x')\nsys.exit(77)\n")
+        f.p.checks["counter"].update(unavailable_exit=77, inputs=["out/*.txt"])
+        self.assertEqual(self.run_blocked(), "blocked")
+        self.assertLessEqual(f.db.execute("SELECT attempt FROM jobs WHERE id='a'").fetchone()[0], 2)
+
     def test_binary_built_by_an_earlier_check(self):
         f = self.f
         (f.root / "app.bin").write_text("old")
@@ -337,9 +351,10 @@ class RewrittenInputTests(Base):
                 self.assertEqual(self.run_blocked(delays), "blocked")
                 self.assertLessEqual(max(map(self.calls.count, "ab")), 3)
 
-    def parked(self):
+    def parked(self, *inputs):
         """Case b is parked. A check of another case keeps writing its input."""
         self.cross()
+        self.f.p.checks["b"]["inputs"].extend(inputs)
         s = Scheduler(self.f.p, self.f.db, None)
 
         async def observe():
@@ -349,8 +364,8 @@ class RewrittenInputTests(Base):
             s.park("b", "blocked", "Needs another input")
         return s
 
-    def woken(self, s, value, by_check):
-        path = self.f.root / "out_a.txt"
+    def woken(self, s, value, by_check, name="out_a.txt"):
+        path = self.f.root / name
         if by_check:
             async def check():
                 with progress.checking(s, False):
@@ -379,6 +394,18 @@ class RewrittenInputTests(Base):
         with s.db:
             s.progressed()
         self.assertTrue(self.woken(s, "check four", True))
+
+    def test_only_repeated_new_check_files_are_discounted(self):
+        (self.f.root / "out").mkdir()
+        s = self.parked("out/*.txt")
+        self.assertTrue(self.woken(s, "x", True, "out/1.txt"))
+        self.assertFalse(self.woken(s, "x", True, "out/2.txt"))
+        self.assertTrue(self.woken(s, "x", False, "out/3.txt"))
+        self.assertTrue(self.woken(s, "x", False, "out/4.txt"))
+        self.assertFalse(self.woken(s, "x", True, "out/5.txt"))
+        with s.db:
+            s.progressed()
+        self.assertTrue(self.woken(s, "x", True, "out/6.txt"))
 
 
 class SharedInputTests(Base):
