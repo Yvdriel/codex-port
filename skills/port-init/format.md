@@ -146,7 +146,9 @@ database under the plan version. Inspect the report and experiment logs in
 `.port/local/runs/`. A failed review can request a revised plan. Planning is
 bounded to three rounds. Each case gets at most 12 planner and reviewer
 answers until its inputs change or one of its own repairs is kept. Then it
-parks as `exhausted`. An explicit missing input parks the case after
+parks as `exhausted`. Edits that a case could pass on without an evidence review
+are judged by a separate read-only thread before their trial. A rejection counts
+as an ordinary failure. An explicit missing input parks the case after
 available steps run. An empty plan with no concrete reason gets a lead
 assessment. A changed input lets the planner revisit the gap once. Broken
 experiments still go to review. On an

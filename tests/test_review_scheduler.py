@@ -54,7 +54,7 @@ class PauseTests(Base):
             p.stop.touch()
             # Finishing this case wakes the loop, so it sees STOP before execute() does.
             return dict(outcome="blocked", summary="Done", edits=[])
-        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", worker), 15))
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(worker)), 15))
 
     def test_pause_waits_for_a_slow_check_and_restores_the_trial(self):
         self.pause()
@@ -103,7 +103,7 @@ class LoanTests(Base):
         async def worker(p, task, *args):
             self.briefs.append(task)
             return left.pop(0)
-        asyncio.run(asyncio.wait_for(execute(self.f.p, self.f.db, "start", worker), 15))
+        asyncio.run(asyncio.wait_for(execute(self.f.p, self.f.db, "start", test_port.approving(worker)), 15))
         self.assertFalse(left)
         return {task["id"]: task for task in snapshot(self.f.p, self.f.db)["tasks"]}
 
@@ -168,7 +168,7 @@ class LoanTests(Base):
                 await asyncio.sleep(0.02)
             editing.remove(task["id"])
             return FIX
-        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", worker), 15))
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(worker)), 15))
         self.assertEqual(overlap, [])
         self.assertEqual(meta(f.db, "phase"), "complete")
         self.assertEqual(sorted(roles), [("a", "triage"), ("b", "implementation")])

@@ -212,7 +212,7 @@ class EvidenceTests(Base):
                 return dict(outcome="blocked", summary="Nothing to change", edits=[])
             name = task["files"][0]
             return dict(outcome="proposed", summary="Increment", edits=[dict(path=name, old="0", new="1")])
-        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", builder, build_check="smoke"), 10))
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(builder), build_check="smoke"), 10))
         result = {task["id"]: task for task in snapshot(f.p, f.db)["tasks"]}
         self.assertEqual((f.root / "plain.txt").read_text(), "1")
         self.assertTrue(result["plain"]["implementation"]["applied"])
@@ -338,7 +338,7 @@ class CaptureTests(Base):
                 return answers.pop(0)
             await asyncio.sleep(1.5)  # The prerequisite's repair is still running.
             return dict(outcome="proposed", summary="Set", edits=[dict(path="prior.txt", old="0", new="1")])
-        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", worker), 20))
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(worker)), 20))
         self.assertEqual(snapshot(f.p, f.db)["phase"], "complete")
         seq = dict(f.db.execute("SELECT task || ':' || status, MIN(seq) FROM events GROUP BY 1"))
         captured = f.db.execute("SELECT MIN(seq) FROM events WHERE note LIKE 'Capture 1/1%'").fetchone()[0]
@@ -375,7 +375,7 @@ class OwnershipTests(Base):
         async def worker(p, task, failures, last, folder, report):
             self.briefs.append(task)
             return answers.pop(0)
-        asyncio.run(asyncio.wait_for(execute(self.f.p, self.f.db, "start", worker), 15))
+        asyncio.run(asyncio.wait_for(execute(self.f.p, self.f.db, "start", test_port.approving(worker)), 15))
         return {task["id"]: task for task in snapshot(self.f.p, self.f.db)["tasks"]}
 
     def test_repair_borrows_the_owners_file_once_and_rechecks_the_owner(self):
@@ -427,7 +427,7 @@ class OwnershipTests(Base):
             self.roles.append(task.get("assignment", "implementation"))
             self.briefs.append(task)
             return self.answers.pop(0)
-        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", worker), 15))
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(worker)), 15))
         return {task["id"]: task for task in snapshot(f.p, f.db)["tasks"]}
 
     def test_case_without_files_locates_the_source_and_repairs_it(self):

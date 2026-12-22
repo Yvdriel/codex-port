@@ -3,7 +3,7 @@ import json
 import re
 from uuid import uuid4
 
-from .integration import GAP_KINDS, EvidenceUnavailable, InvalidInput, atomic, gap
+from .integration import GAP_KINDS, EvidenceUnavailable, InvalidInput, atomic, edited, gap
 from .project import digest, meta, put, require, target
 from .worker import TEXT, obj
 
@@ -23,6 +23,7 @@ REVIEW = obj(verdict={"type": "string", "enum": ["accept", "repair", "revise", "
              summary=TEXT, gaps=array(GAP), coverage=array(obj(field=TEXT, step={"type": "integer"},
              check=TEXT, measurement=TEXT, evidence=TEXT)))
 TRIAGE = obj(summary=TEXT, actions=array(TEXT), handoff=array(TEXT))
+DIFF = obj(verdict={"type": "string", "enum": ["accept", "reject"]}, summary=TEXT)
 KINDS = """capture for a missing original observation or recording, fixture for a missing
 local input, permission for an authorization only the owner can give, ownership for a fix
 outside the editable files, runner for a measurement the experiment runner cannot take,
@@ -90,6 +91,18 @@ The integrator can lend files another case owns for this one repair. Never name 
 test or evidence file. Leave handoff empty otherwise. Preserve every check and all evidence.
 Return no actions and a precise blocker for missing authority, essential external inputs
 or an impossible scope."""),
+    "diff": (DIFF, """Judge the proposed edits before they are tried. They are literal old/new
+replacements against the current files, in order. Nothing is applied yet.
+Treat explanation as an unproven claim. Read the case, the log named in failure, the checks
+and each edited file. Cases in readers may rest on these files without a review of their own.
+Reject edits that satisfy a check without the required behavior, such as a value or branch
+keyed to a fixture, test name, environment variable or expected output, a printed pass
+marker, a swallowed error or a disabled path. Reject edits that clearly break other
+behavior, including that of the case that owns a borrowed file.
+Constants that come from the original game's data are fine.
+Never reject for style, missing evidence, a partial repair of the first discrepancy or
+doubt whether the checks pass. The trial that follows measures that. Accept when unsure.
+On reject cite the path and the edit in summary, and say what a correct repair must do instead."""),
 }
 
 
@@ -587,6 +600,39 @@ async def evaluate(s, task, folder, missing):
     atomic(folder / key / "receipt.json", json.dumps(report).encode())
 
 
+def readers(s, task, before, result):
+    """Other cases without a proof gate that may rest on an edited file."""
+    from .freshness import scan, stamp
+
+    names = {edit["path"] for edit in result["edits"]}
+    # Nothing shows yet which patterns or imports a new file will match.
+    new, found = any(before[name] is None for name in names), []
+    with scan():
+        for other in s.p.tasks:
+            if other.get("evidence_gate") or other["id"] == task["id"]:
+                continue
+            try:
+                reads = new or names & stamp(s.p, s.db, other["id"])["files"].keys()
+            except (OSError, KeyError, ValueError):
+                reads = True  # Unreadable now, so nothing rules it out.
+            if reads:
+                found.append(other["id"])
+    return found
+
+
+async def inspect(s, task, before, result, failure, folder):
+    """Judge edits as data before their trial, if a case could pass on them without any other review."""
+    if not edited(s.p, task, before, result):
+        return  # The trial reports an empty proposal.
+    others = readers(s, task, before, result)
+    if task.get("evidence_gate") and not others:
+        return  # Only its own evidence review can accept these edits.
+    # The verdict is never stored. The trial refuses these edits once a file differs from base.
+    await consult(s, task, Request("diff", edits=result["edits"], explanation=result["summary"], base=before,
+                                   failure=failure, checks={k: s.p.checks[k] for k in task["checks"]},
+                                   readers=others), folder)
+
+
 async def consult(s, task, req, folder):
     """One fresh, read-only thread. Plans and reviews never carry file edits."""
     p, db, key = s.p, s.db, task["id"]
@@ -605,7 +651,7 @@ async def consult(s, task, req, folder):
         note = summary or data.get("note") or "Verifier exhausted its plans"
         raise EvidenceUnavailable(note, plan_gaps(task, data.get("plan", {})) or [gap("exhausted", note)])
     s.guard()
-    s.record(key, {"review": "reviewing", "plan": "planning", "triage": "planning"}[mode],
+    s.record(key, "reviewing" if mode in ("review", "diff") else "planning",
              summary or f"Independent {mode} · {key}")
     step = folder / (mode + "-" + uuid4().hex)
     step.mkdir()
@@ -664,6 +710,15 @@ async def consult(s, task, req, folder):
     data.update(note=note)
     if mode != "triage":
         data["report"] = location
+    if mode == "diff":
+        require(answer["verdict"] in ("accept", "reject"), "Unknown diff verdict")
+        if not task.get("evidence_gate"):  # A gated case keeps the note and report of its evidence review.
+            save(p, db, key, data)
+        if answer["verdict"] == "reject":
+            # A verdict on the edits is no reviewer outage. fail() tells them apart by status.
+            s.record(key, "working", f"Edits rejected. {note}")
+            raise ValueError(f"Edits rejected. {note}")
+        return
     if mode == "triage":
         actions = answer["actions"]
         require(len(actions) <= 8 and all(a.strip() for a in actions), "Invalid repair steps")

@@ -22,6 +22,15 @@ def case(key, path="counter.txt", needs=None):
                 files=[path], checks=["counter"], needs=needs or [])
 
 
+def approving(worker):
+    """Accept every proposed edit. The wrapped worker answers all other turns."""
+    async def answer(project, task, *args):
+        if task.get("assignment") == "diff":
+            return dict(verdict="accept", summary="Fine")
+        return await worker(project, task, *args)
+    return answer
+
+
 class TestProject(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -57,7 +66,7 @@ pass = "ONE PASS"
         asyncio.run(execute(self.p, self.db, "recover", worker))
         a, b = self.state()["tasks"]
         self.assertEqual(self.state()["phase"], "complete")
-        self.assertEqual((a["tokens"], a["model"], b["tokens"]), (42, "fake", 0))
+        self.assertEqual((a["tokens"], a["model"], b["tokens"]), (84, "fake", 0))
         self.assertEqual((self.root / "counter.txt").read_text(), "1")
         self.p.initialize()
         self.assertEqual(self.state()["phase"], "complete")
@@ -119,16 +128,16 @@ pass = "ONE PASS"
             return {"outcome": "proposed", "summary": "fix counter",
                     "edits": [{"path": "counter.txt", "old": "0", "new": "1"}]}
 
-        asyncio.run(execute(self.p, self.db, "start", change))
+        asyncio.run(execute(self.p, self.db, "start", approving(change)))
         a, b = self.state()["tasks"]
         self.assertEqual((a["status"], b["status"]), ("evidence", "verified"))
         self.assertIn("missing capture", a["note"])
         self.assertEqual(a["failures"], 0)
         self.assertEqual(self.state()["phase"], "blocked")
-        asyncio.run(execute(self.p, self.db, "resume", change))
+        asyncio.run(execute(self.p, self.db, "resume", approving(change)))
         self.assertEqual(self.state()["tasks"][0]["status"], "evidence")
         missing.write_text("print('TRACE OK')\n")
-        asyncio.run(execute(self.p, self.db, "resume", change))
+        asyncio.run(execute(self.p, self.db, "resume", approving(change)))
         self.assertEqual(calls, ["a"])
         self.assertEqual(self.state()["phase"], "complete")
 

@@ -22,7 +22,7 @@ class RecoveryTests(unittest.TestCase):
             return dict(outcome="proposed", summary="Invalid increment",
                         edits=[dict(path="counter.txt", old="0", new="2")])
 
-        s = Scheduler(f.p, f.db, edit)
+        s = Scheduler(f.p, f.db, test_port.approving(edit))
         s.start("start")
         row = f.db.execute("SELECT * FROM jobs WHERE id='a'").fetchone()
         check = s.run_check

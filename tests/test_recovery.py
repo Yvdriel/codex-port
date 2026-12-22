@@ -57,7 +57,7 @@ class Recovery(unittest.TestCase):
                 raise RuntimeError("429 usage limit")
             return dict(outcome="proposed", summary="Wrong",
                         edits=[dict(path="counter.txt", old="0", new="2")])
-        s = Scheduler(f.p, f.db, worker)
+        s = Scheduler(f.p, f.db, test_port.approving(worker))
         for n in range(1, 5):
             asyncio.run(s.attempt(f.p.items["a"], f.db.execute("SELECT * FROM jobs WHERE id='a'").fetchone()))
             row = f.state()["tasks"][0]

@@ -7,7 +7,7 @@ from uuid import uuid4
 from .integration import EvidenceUnavailable, atomic, hashes
 from .progress import inputs
 from .project import event, meta, put
-from .verification import state
+from .verification import inspect, state
 
 
 def marker(s, key):
@@ -115,19 +115,18 @@ async def build(s, task):
         before = hashes(s.p, task["files"])
         s.record(key, "working", "Independent implementation · final verification pending")
         brief = dict(task, build_ahead=True)
-        try:
-            result = await s.ask(brief, 0, prior[-1200:], folder, report)
-        except Halted as limit:
-            # A spending limit is no verdict on this case. Keep its attempts.
-            s.record(key, "pending", limit)
-            return
+        result = await s.ask(brief, 0, prior[-1200:], folder, report)
         s.guard()
         atomic(folder / "result.json", json.dumps(result).encode())
         if result["outcome"] == "blocked" or not result["edits"]:
             finish(result["summary"], "declined")
             return
+        await inspect(s, task, before, result, prior, folder)
         await integrate(s, task, folder, before, result)
         finish("Offline checks passed. Awaiting verification. " + result["summary"], "applied")
+    except Halted as limit:
+        # A spending limit is no verdict on this case. Keep its attempts.
+        s.record(key, "pending", limit)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, TimeoutError, EvidenceUnavailable) as exc:
         transient = isinstance(exc, (TimeoutError, RuntimeError, ConnectionError))
         finish(f"Implementation deferred: {str(exc) or type(exc).__name__}", "retry" if transient else "failed")

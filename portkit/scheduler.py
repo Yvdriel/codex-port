@@ -103,6 +103,7 @@ class Scheduler:
         self.generated = {}  # Per input, the content a check last wrote.
         self.reopened = {}  # Per case, the check output that reopened it since the last progress.
         self.outages = {}  # Per case, consecutive quota errors. They say nothing about the case itself.
+        self.refusals = {}  # The same for reviewers. A new proposal does not show that they have quota again.
         self.judged = {}  # Per case, the tracked inputs its current check batch started from.
         self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs. "" is final() and lasts.
         self.regressed = Counter()  # Per check, final runs it failed since the last retained repair.
@@ -187,7 +188,8 @@ class Scheduler:
                 raise Halted(reason)
             async with asyncio.timeout(self.p.timeout):
                 answer = await self.worker(self.p, task, failures, last, folder, report)
-            self.outages.pop(task["id"], None)
+            reviewed = task.get("assignment") in ("review", "diff")
+            (self.refusals if reviewed else self.outages).pop(task["id"], None)
             return answer
 
     def scope(self, key):
@@ -242,7 +244,7 @@ class Scheduler:
             v.gap("evidence" if status == "evidence" else "repair", message)]
         put(self.db, f"gap:{self.p.version}:{key}", json.dumps(gaps))
         event(self.db, key, status, message)
-        self.outages.pop(key, None)
+        self.available(key)
 
     def record(self, key, status, message):
         with self.db:
@@ -266,12 +268,16 @@ class Scheduler:
                 self.release(key)
                 freshness.accept(self.p, self.db, key, stamp)
                 self.db.execute("DELETE FROM meta WHERE key=?", (f"gap:{self.p.version}:{key}",))
-                self.outages.pop(key, None)
+                self.available(key)
                 self.progressed()
             if key and status in ("evidence", "blocked"):
                 self.park(key, status, message)
                 return
             event(self.db, key, status, message)
+
+    def available(self, key):
+        self.outages.pop(key, None)
+        self.refusals.pop(key, None)
 
     def hold(self, key):
         """Its own check, or another one, would change the inputs again and reopen it for free."""
@@ -324,13 +330,14 @@ class Scheduler:
         quota = isinstance(error, RuntimeError) and any(
             x in note.lower() for x in ("rate limit", "usage limit", "429", "quota"))
         with self.db:
-            if quota:
-                self.outages[key] = self.outages.get(key, 0) + 1
-            else:
-                self.outages.pop(key, None)
-                self.db.execute("UPDATE jobs SET failures=failures+1 WHERE id=?", (key,))
             n, stage = self.db.execute("SELECT failures,status FROM jobs WHERE id=?", (key,)).fetchone()
-            n = self.outages.get(key, n)
+            if quota:
+                counts = self.refusals if stage == "reviewing" else self.outages
+                n = counts[key] = counts.get(key, 0) + 1
+            else:
+                self.available(key)
+                n += 1
+                self.db.execute("UPDATE jobs SET failures=? WHERE id=?", (n, key))
             # A planner or reviewer outage is not an implementation failure.
             if not permanent and not triage and stage not in ("planning", "reviewing") \
                     and n >= 3 and not quota and self.p.config.get("verification") \
@@ -582,7 +589,7 @@ class Scheduler:
                 return
             before = hashes(self.p, task["files"])
             self.record(key, "working", discrepancy)
-            prior = (row["note"] + "\n" + discrepancy)[-1800:]
+            prior = row["note"] + "\n" + discrepancy[-1800:]
             data = v.state(self.p, self.db, key)
             brief = task
             if data.get("actions"):
@@ -614,6 +621,7 @@ class Scheduler:
             if not self.ready(task):
                 self.record(key, "pending", "Prerequisite changed during repair")
                 return
+            await v.inspect(self, task, before, result, discrepancy, folder)
             deferred = None
             async with self.trial(task, folder, before, result) as after:
                 checks = folder / "checks"

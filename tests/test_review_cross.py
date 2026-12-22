@@ -46,7 +46,7 @@ class MovedInputTests(Base):
             while f.db.execute("SELECT status FROM jobs WHERE id='a'").fetchone()[0] != "verified":
                 await asyncio.sleep(0.02)
             return BLOCKED if len(self.calls) < 3 else dict(summary="Nothing to change", actions=[], handoff=[])
-        return f, worker
+        return f, test_port.approving(worker)
 
     def test_repair_that_lands_during_a_worker_turn_wakes_the_parked_case(self):
         f, worker = self.cross()
@@ -142,7 +142,7 @@ class InputsDuringCheckTests(Base):
         async def worker(*args):
             self.calls += 1
             return FIX
-        s = Scheduler(self.f.p, self.f.db, worker)
+        s = Scheduler(self.f.p, self.f.db, test_port.approving(worker))
         real = s.run_check
 
         async def run_check(*args, **kwargs):
@@ -225,7 +225,7 @@ class InputsDuringCheckTests(Base):
 
         async def worker(*args):
             return dict(FIX, edits=[dict(path="lib/engine.py", old="VALUE = 0", new="VALUE = 1")])
-        s.worker = worker
+        s.worker = test_port.approving(worker)
         self.assertEqual(self.attempt(s)["status"], "verified")
         self.assertIn("lib/helper.py", json.loads(meta(f.db, "fresh:a"))["files"])
 
@@ -526,7 +526,7 @@ class LentStampTests(Base):
 
         async def worker(*args):
             return answers.pop(0)
-        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", worker), 15))
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(worker)), 15))
         self.assertEqual(meta(f.db, "phase"), "complete")
         with f.db:
             self.assertEqual(freshness.refresh(f.p, f.db), set())
@@ -567,7 +567,7 @@ class ProbeReasonTests(Base):
             while not f.db.execute("SELECT 1 FROM events WHERE note LIKE 'Capture deferred%'").fetchone():
                 await asyncio.sleep(0.02)
             return dict(outcome="proposed", summary="Set", edits=[dict(path="prior.txt", old="0", new="1")])
-        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", worker), 20))
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(worker)), 20))
         self.assertFalse(left)
         return self.case.requests()
 

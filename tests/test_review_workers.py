@@ -145,7 +145,7 @@ class WorkerTests(unittest.TestCase):
             return dict(outcome="proposed", summary="Stop the loop",
                         edits=[dict(path="counter.txt", old="0", new="1")])
 
-        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", repair), 20))
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(repair)), 20))
         self.assertEqual(f.state()["phase"], "complete")
         self.assertEqual(len(seen), 1)
         self.assertIn("timed out", seen[0])

@@ -35,7 +35,8 @@ def hashes(project, files):
     return result
 
 
-def apply(project, task, before, result, folder):
+def edited(project, task, before, result):
+    """The new text per file, or an error if the edits cannot apply. Writes nothing."""
     require(result["outcome"] == "proposed" and isinstance(result["edits"], list),
             "Expected a proposed change")
     updates = {}
@@ -53,10 +54,16 @@ def apply(project, task, before, result, folder):
             require(old and text.count(old) == 1, f"Expected unique edit context in {name}")
             updates[name] = text.replace(old, new, 1)
     require(hashes(project, task["files"]) == before, "Files changed during work")
+    require(not updates or any(before[name] != digest(text.encode()) for name, text in updates.items()),
+            "No implementation change")
+    return updates
+
+
+def apply(project, task, before, result, folder):
+    updates = edited(project, task, before, result)
     if not updates:
         return
     after = {name: digest(text.encode()) for name, text in updates.items()}
-    require(any(before[k] != after[k] for k in after), "No implementation change")
     for name in updates:
         if before[name] is not None:
             atomic(folder / "before" / name, target(project.root, name).read_bytes())
