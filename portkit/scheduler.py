@@ -381,9 +381,10 @@ class Scheduler:
                 require(hashes(self.p, after) == after, "Concurrent implementation change")
                 with self.db:
                     freshness.refresh(self.p, self.db, changed=after)
+                    data = v.state(self.p, self.db, key)
                     if lent:
-                        data = v.state(self.p, self.db, key)
                         data["lent"] = sorted(lent.union(data.get("lent", ())))
+                    if data.pop("turns", 0) or lent:
                         put(self.db, v.state_key(self.p, key), json.dumps(data))
                     self.moves.pop(key, None)
                     self.progressed()

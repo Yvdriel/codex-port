@@ -6,9 +6,10 @@ import unittest
 from test_unblocking import Base
 import test_verification
 from test_verification import plan, verdict
-from portkit.project import Project, meta
+from portkit.freshness import refresh
+from portkit.project import Project, meta, snapshot
 from portkit.scheduler import execute
-from portkit.verification import bind_coverage, save, state
+from portkit.verification import TURNS, bind_coverage, save, state
 
 RUNNER = """
 import json, os, sys
@@ -175,6 +176,82 @@ class ReviewTests(Base):
         self.run_until_stop(steps("measures"))
         self.assertEqual(f.calls, ["plan", "plan"])
         self.assertIn("Missing measured fields: value", self.requests("plan")[1]["missing"])
+
+    def answer(self, reply, mode="start"):
+        """Answer without end. The limit only keeps a broken cap from hanging the suite."""
+        f = self.f
+
+        async def worker(p, task, failures, last, folder, report):
+            f.calls.append(task.get("assignment", "implementation"))
+            if len(f.calls) > 40:
+                raise PermissionError("Never stops")
+            return reply(f.calls[-1])
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, mode, worker), 60))
+        return snapshot(f.p, f.db)["tasks"][0]
+
+    def rejected(self, mode):
+        if mode == "review":
+            return verdict("repair")
+        answer = steps("rejects")
+        answer["steps"][0]["goal"] = f"Attempt {len(self.f.calls)}"
+        return answer
+
+    def assert_exhausted(self, case):
+        self.assertEqual((case["status"], [item["kind"] for item in case["gaps"]]), ("evidence", ["exhausted"]))
+        self.assertIn(f"{TURNS} planning and review turns", case["note"])
+        self.assertEqual(state(self.f.p, self.f.db, "demo")["turns"], TURNS)
+
+    def test_rejected_experiments_answered_with_repair_end_as_exhausted(self):
+        case = self.answer(self.rejected)
+        self.assertEqual(self.f.calls, ["plan"] * 4 + ["review"] + ["plan"] * 3 + ["review"] + ["plan"] * 3)
+        self.assert_exhausted(case)
+
+    def test_input_rewritten_by_every_experiment_cannot_be_reviewed_forever(self):
+        f = self.f = self.fixture(test_verification.VerificationTests)
+        f.task["inputs"] = ["runs"]
+        f.load()
+        case = self.answer(lambda mode: plan() if mode == "plan" else verdict())
+        # Check output reopens a parked case once.
+        self.assertLessEqual(len(f.calls), 2 * TURNS)
+        self.assert_exhausted(case)
+
+    def test_turn_count_survives_resume_and_resets_on_a_changed_input(self):
+        f = self.f
+        (f.root / "count").write_text("1")
+        self.seed("rejects", turns=TURNS - 1)
+        case = self.answer(self.rejected, "resume")
+        self.assertEqual(f.calls, ["plan"])
+        self.assert_exhausted(case)
+        signal = f.p.local / "recheck/demo"
+        signal.parent.mkdir()
+        signal.write_text("Runner extended")
+        result = f.simulate([steps("measures"), verdict()], "resume")
+        self.assertEqual((f.calls, result["phase"]), (["plan", "plan", "review"], "complete"))
+
+    def test_retained_repair_opens_a_new_allowance(self):
+        self.seed("measures", repair=1, note="Step 1 fails", turns=TURNS)
+        result = self.f.simulate([self.edit("1"), verdict()])
+        self.assertEqual((self.f.calls, result["phase"]), (["implementation", "review"], "complete"))
+
+    def test_changed_input_resets_the_turns_of_a_verified_case(self):
+        f = self.f
+        (f.root / "count").write_text("1")
+        f.simulate([steps("measures"), verdict()])
+        self.assertEqual(state(f.p, f.db, "demo")["turns"], 2)
+        with f.db:
+            refresh(f.p, f.db, changed={"count": "other"})
+        self.assertEqual(snapshot(f.p, f.db)["tasks"][0]["status"], "pending")
+        saved = state(f.p, f.db, "demo")
+        self.assertFalse({"turns", "approved"} & saved.keys())
+
+    def test_diagnosis_is_no_planning_turn(self):
+        f = self.f
+        self.seed("measures", turns=TURNS)
+        with f.db:
+            f.db.execute("UPDATE jobs SET status='replan', note='Stalled' WHERE id='demo'")
+        case = self.answer(lambda mode: dict(summary="Split it", actions=["Increment"], handoff=[]))
+        self.assertEqual(f.calls, ["triage"])
+        self.assert_exhausted(case)
 
 
 if __name__ == "__main__":

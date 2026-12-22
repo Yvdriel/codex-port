@@ -144,7 +144,9 @@ case or a retained repair. It defaults to 10,000,000. Zero disables either.
 The scheduler stores plans, repairs and review references in the local
 database under the plan version. Inspect the report and experiment logs in
 `.port/local/runs/`. A failed review can request a revised plan. Planning is
-bounded to three rounds. An explicit missing input parks the case after
+bounded to three rounds. Each case gets at most 12 planner and reviewer
+answers until its inputs change or one of its own repairs is kept. Then it
+parks as `exhausted`. An explicit missing input parks the case after
 available steps run. An empty plan with no concrete reason gets a lead
 assessment. A changed input lets the planner revisit the gap once. Broken
 experiments still go to review. On an

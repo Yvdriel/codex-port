@@ -251,8 +251,7 @@ def refresh(project, db, changed=None):
         db.execute("DELETE FROM meta WHERE key=?", (f"fresh:{key}",))
         name = f"verify:{project.version}:{key}"
         data = json.loads(meta(db, name) or "{}")
-        if data.get("approved"):
-            data.pop("approved")
+        if any([data.pop(field, None) for field in ("approved", "turns")]):
             put(db, name, json.dumps(data))
         event(db, key, "pending", reason)
     return set(stale)

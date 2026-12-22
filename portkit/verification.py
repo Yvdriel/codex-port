@@ -16,6 +16,7 @@ GAP = obj(kind={"type": "string", "enum": list(GAP_KINDS)}, fields=array(TEXT), 
 PROBE = obj(goal=TEXT, fields=array(TEXT), input=TEXT, script=TEXT)
 PROBES, PROBE_BUDGET = 4, 8  # Per plan and per case. Every probe is a live reference run.
 CORRECTIONS = 3  # Rejected experiments a planner may fix before a reviewer has to look.
+TURNS = 12  # Planner and reviewer answers per case until its inputs change or its own repair is kept.
 PLAN = obj(summary=TEXT, blocker=TEXT, gaps=array(GAP), probes=array(PROBE), steps=dict(array(obj(goal=TEXT,
            fields=array(TEXT), checks=array(TEXT), test=TEXT)), maxItems=12))
 REVIEW = obj(verdict={"type": "string", "enum": ["accept", "repair", "revise", "blocked"]},
@@ -592,6 +593,11 @@ async def consult(s, task, req, folder):
     data = state(p, db, key)
     mode = req.mode
     summary = req.context.get("missing", "")
+    counted = mode in ("plan", "review")
+    if counted and data.get("turns", 0) >= TURNS:
+        last = summary or req.context.get("failure") or data.get("note", "")
+        note = f"{TURNS} planning and review turns without progress. {last}".strip()
+        raise EvidenceUnavailable(note, [gap("exhausted", note)])
     if mode == "plan" and req.context.get("invalid"):
         data.update(corrections=data.get("corrections", 0) + 1, round=max(0, data.get("round", 0) - 1))
         save(p, db, key, data)
@@ -647,8 +653,11 @@ async def consult(s, task, req, folder):
     s.guard()
     path = step / "result.json"
     atomic(path, json.dumps(answer).encode())
-    if mode == "plan" and data.pop("probe_failures", None):
-        save(p, db, key, data)  # Delivered, whatever becomes of this plan.
+    if counted:
+        if mode == "plan":
+            data.pop("probe_failures", None)
+        data["turns"] = data.get("turns", 0) + 1
+        save(p, db, key, data)  # Delivered, whatever becomes of this answer.
     location = str(path.relative_to(p.root))
     note = answer["summary"].strip()
     require(note, "Empty verifier report")
