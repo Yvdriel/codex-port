@@ -107,6 +107,25 @@ timeout = 30
                 self.assertTrue(path.exists())
                 path.unlink()
 
+    def test_recovery_tolerates_a_check_group_that_is_exiting(self):
+        for name in ("check.json", "offline-check.json"):
+            with self.subTest(name=name):
+                path = self.p.local / name
+                path.write_text(json.dumps({"check": "one", "pid": 55555}))
+                with patch.object(cli.os, "killpg", side_effect=[PermissionError, ProcessLookupError]):
+                    cli.wait_for_checks(self.p, self.db)
+                self.assertTrue(path.exists())  # The scheduler reconciles the stale lease.
+                path.unlink()
+
+    def test_recovery_still_refuses_a_group_it_may_not_signal(self):
+        (self.p.local / "check.json").write_text(json.dumps({"check": "one", "pid": 55555}))
+        clock = iter(range(100))
+        with patch.object(cli.os, "killpg", side_effect=PermissionError), \
+                patch.object(cli.time, "sleep"), \
+                patch.object(cli.time, "monotonic", side_effect=lambda: next(clock)):
+            with self.assertRaises(PermissionError):
+                cli.wait_for_checks(self.p, self.db)
+
     def test_pidless_lease_requires_reconciliation(self):
         (self.p.local / "check.json").write_text('{"check":"one"}')
         with self.assertRaisesRegex(ValueError, "Interrupted check launch"):

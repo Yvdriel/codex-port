@@ -107,6 +107,21 @@ def lease_name(project, key):
     return "offline-check.json" if references and not live else "check.json"
 
 
+def group_alive(pid):
+    """Probe a check's process group. macOS also refuses a group of exiting processes, which vanish shortly."""
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            os.killpg(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 def reconcile(project):
     for name in ("check.json", "offline-check.json"):
         lease = project.local / name
@@ -114,20 +129,8 @@ def reconcile(project):
             continue
         info = json.loads(lease.read_text())
         require("pid" in info, f"Interrupted check launch. Reconcile {name} before resume.")
-        deadline = time.monotonic() + 2
-        while True:
-            try:
-                os.killpg(info["pid"], 0)
-            except ProcessLookupError:
-                lease.unlink()
-                break
-            except PermissionError:
-                # macOS also refuses a group of exiting processes. Those vanish shortly.
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
-            else:
-                raise ValueError("An earlier check is still running. Wait for it before resuming.")
+        require(not group_alive(info["pid"]), "An earlier check is still running. Wait for it before resuming.")
+        lease.unlink()
     journal = project.local / "integration.json"
     if journal.exists():
         data = json.loads(journal.read_text())

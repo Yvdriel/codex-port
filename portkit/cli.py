@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from .integration import group_alive
 from .project import Project, event, find_root, gaps, meta, require, snapshot
 from .scheduler import UnfinishedIntegration, execute
 from .web import serve
@@ -49,9 +50,7 @@ def wait_for_checks(project, db):
             pid, key = lease.get("pid"), lease.get("check")
             require(type(pid) is int and pid > 1 and key in project.checks,
                     f"Interrupted check launch. Inspect {name} before resuming.")
-            try:
-                os.killpg(pid, 0)
-            except ProcessLookupError:
+            if not group_alive(pid):
                 continue  # Scheduler reconciliation removes the stale lease.
             if name not in deadlines:
                 remaining = project.checks[key].get("timeout", 300) - max(0, time.time() - path.stat().st_mtime)
