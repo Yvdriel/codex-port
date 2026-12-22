@@ -104,7 +104,7 @@ class Scheduler:
         self.reopened = {}  # Per case, the check output that reopened it since the last progress.
         self.outages = {}  # Per case, consecutive quota errors. They say nothing about the case itself.
         self.judged = {}  # Per case, the tracked inputs its current check batch started from.
-        self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs. "" is final().
+        self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs. "" is final() and lasts.
         self.held = {}  # Per case parked for moving inputs, the recheck signal it saw. Only a new one reopens it.
         self.signals = {}  # Per case, the recheck signal at the start of its current check batch.
         self.preparing = set()
@@ -722,7 +722,7 @@ class Scheduler:
                 if not isinstance(exc, (v.Request, EvidenceUnavailable, ValueError)):
                     break  # A broken tool would fail every later check too.
         if broken:
-            self.moves.pop("", None)
+            # Keep the moved names. Output that breaks its own reader would otherwise count as new every round.
             self.record("", "running", f"Reopened {', '.join(broken)} after integration")
             return False
         self.guard()

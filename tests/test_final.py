@@ -124,14 +124,17 @@ class FinalTests(FinalBase):
             self.final()
         self.assertEqual(meta(self.f.db, "phase"), "checking")
 
-    def test_moved_names_are_forgotten_after_a_regression(self):
-        self.add("a", inputs=["b.runs"])
-        self.add("b", "assert len(runs.read_text()) != 2")
+    def test_check_output_that_breaks_its_reader_does_not_loop(self):
+        shared = self.f.root / "shared"
+        shared.write_text("0")
+        self.add("a", "assert Path('shared').read_text() == '0'", inputs=["shared"])
+        self.add("b", "p = Path('shared')\np.write_text('1' if p.read_text() == '0' else '0')")
         self.scheduler()
         self.assertEqual([self.final(), self.final()], [False, False])
-        self.assertEqual(self.statuses()["b"], "retry")
-        self.verify("b")
-        self.assertEqual([self.final(), self.final()], [False, True])
+        self.assertEqual(self.statuses(), dict(a="retry", b="verified"))
+        self.verify("a")
+        self.assertTrue(self.final())
+        self.assertEqual(meta(self.f.db, "phase"), "complete")
 
 
 class FinalEvidenceTests(FinalBase):
