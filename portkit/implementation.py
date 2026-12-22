@@ -69,7 +69,7 @@ async def build(s, task):
                          (total-used, data.get("model"), key))
         used = total
 
-    from .scheduler import Halted
+    from .scheduler import AlreadyBroken, Halted
 
     saved = json.loads(meta(s.db, marker(s, key)) or "{}")
     attempts = saved.get("attempts", 0) + 1
@@ -128,5 +128,5 @@ async def build(s, task):
         # A spending limit is no verdict on this case. Keep its attempts.
         s.record(key, "pending", limit)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, TimeoutError, EvidenceUnavailable) as exc:
-        transient = isinstance(exc, (TimeoutError, RuntimeError, ConnectionError))
+        transient = isinstance(exc, (TimeoutError, RuntimeError, ConnectionError, AlreadyBroken))
         finish(f"Implementation deferred: {str(exc) or type(exc).__name__}", "retry" if transient else "failed")

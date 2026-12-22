@@ -14,6 +14,9 @@ from .project import Project, event, meta, put, require
 from .worker import run_worker
 
 
+GUARD_SECONDS = 120  # After this, a trial starts no more checks of other cases. Their cases only reopen.
+
+
 class PrerequisiteChanged(Exception):
     """Another writer invalidated a prerequisite while this proposal waited."""
 
@@ -22,6 +25,22 @@ class CheckFailure(ValueError):
     def __init__(self, key, exc):
         self.control = key
         super().__init__(str(exc))
+
+
+class Regression(ValueError):
+    """An edit fails a check of verified cases that rest on its files."""
+
+    def __init__(self, cases, control, exc):
+        self.cases, self.control = cases, control
+        super().__init__(f"Edit breaks {', '.join(cases)}. {exc}")
+
+
+class AlreadyBroken(ValueError):
+    """The check of other verified cases also fails without the edit. The edit is not at fault."""
+
+    def __init__(self, broken, exc):
+        self.control = broken.control
+        super().__init__(f"Edit not kept. The check of {', '.join(broken.cases)} fails without it too. {exc}")
 
 
 class UnfinishedIntegration(Exception):
@@ -112,6 +131,8 @@ class Scheduler:
         self.preparing = set()
         self.prepared = set()
         self.trial_files = ()
+        self.ran = set()  # Checks that passed on the files of the current trial.
+        self.excused = set()  # Case and broken check pairs that already cost no failure once.
         self.closing = False
         self.gates = {t["evidence_gate"]: t for t in project.tasks if "evidence_gate" in t}
         self.unlocks = downstream(project)
@@ -377,6 +398,7 @@ class Scheduler:
         async with self.writing():
             if not early and not self.ready(task):
                 raise PrerequisiteChanged
+            self.ran.clear()  # Checks that ran during the wait saw the files before this edit.
             with progress.own(self):
                 after = apply(self.p, task, before, result, folder)
             freshness.forget()
@@ -388,6 +410,7 @@ class Scheduler:
                 if not early:
                     self.judge(key, lent)
                 yield after
+                await self.guard_verified(after, lent, folder / "checks" / "owners")
                 self.guard()
                 require(hashes(self.p, after) == after, "Concurrent implementation change")
                 with self.db:
@@ -401,10 +424,13 @@ class Scheduler:
                     self.regressed.clear()
                     self.progressed()
                 (self.p.local / "integration.json").unlink()
-            except BaseException:
+            except BaseException as exc:
                 with progress.own(self):
                     reconcile(self.p)
                 freshness.forget()
+                self.trial_files = ()
+                if isinstance(exc, Regression):
+                    await self.recheck_restored(exc, folder / "checks" / "restored")
                 raise
             finally:
                 self.trial_files = ()
@@ -414,7 +440,9 @@ class Scheduler:
         async with self.lanes[lane]:
             self.guard()
             with progress.checking(self, lane == "check.json"):
-                return await check(self.p, key, folder, changed=self.trial_files, **kwargs)
+                log = await check(self.p, key, folder, changed=self.trial_files, **kwargs)
+        self.ran.add(key)
+        return log
 
     async def control(self, key, folder):
         try:
@@ -474,24 +502,51 @@ class Scheduler:
             return
         self.record(key, "pending", "Prepared. Awaiting verified prerequisites.")
 
-    async def guard_owners(self, task, after, folder, ran):
-        """A lent file still has to satisfy the verified cases that own it."""
-        for name in sorted(set(after).intersection(task.get("borrowed", ()))):
-            for owner in self.p.tasks:
-                if name not in owner["files"] or self.db.execute(
-                        "SELECT status FROM jobs WHERE id=?", (owner["id"],)).fetchone()[0] != "verified":
-                    continue
-                for control in owner["checks"]:
-                    if control in ran or control == owner.get("evidence_gate"):
-                        continue
-                    ran.add(control)
-                    folder.mkdir(exist_ok=True)
-                    try:
-                        await self.run_check(control, folder)
-                    except EvidenceUnavailable:
-                        pass  # The owner's own missing proof is not a regression.
-                    except ValueError as exc:
-                        raise ValueError(f"Lent file {name} breaks {owner['id']}. {exc}") from exc
+    async def guard_verified(self, after, lent, folder):
+        """An edit has to keep the checks of the verified cases that rest on its files."""
+        cfg = self.p.config.get("verification", {})
+        never = {*self.gates, cfg.get("runner"), cfg.get("prober")}
+        references = set(cfg.get("references", ()))
+        queue, cases = set(), {}
+        for key in progress.verified(self):
+            stamp = json.loads(meta(self.db, f"fresh:{key}") or "{}")
+            if not stamp or not freshness.touched(self.p, stamp, after):
+                continue
+            item = self.p.items[key]
+            owner = bool(lent.intersection(item["files"]))
+            steps = v.state(self.p, self.db, key).get("plan", {}).get("steps", ())
+            names = {name for step in steps for name in step["checks"]} - references
+            names.update(name for name in item["checks"] if owner or name not in references)
+            for name in names - never:
+                cases.setdefault(name, set()).add(key)
+                queue.add((name in references, not owner, -self.unlocks[key], key, name))
+        until, tried = time.monotonic() + GUARD_SECONDS, set()
+        for _, extra, _, _, name in sorted(queue):
+            if name in self.ran or name in tried or extra and time.monotonic() >= until:
+                continue
+            tried.add(name)
+            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                await self.run_check(name, folder)
+            except EvidenceUnavailable:
+                pass  # Missing proof of another case is not a regression.
+            except (ValueError, FileNotFoundError, PermissionError) as exc:
+                self.guard()  # A changed plan is no verdict on the edit.
+                raise Regression(sorted(cases[name]), name, exc) from exc
+
+    async def recheck_restored(self, broken, folder):
+        """Reopen verified cases whose check fails without the edit too, or they would block every edit."""
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            await self.run_check(broken.control, folder)
+        except EvidenceUnavailable:
+            pass
+        except (ValueError, FileNotFoundError, PermissionError) as exc:
+            self.guard()
+            with self.db:
+                freshness.refresh(self.p, self.db, changed={}, broken=dict.fromkeys(
+                    broken.cases, f"Its check fails without any new edit. {exc}"))
+            raise AlreadyBroken(broken, exc) from exc
 
     async def attempt(self, task, row):
         key = task["id"]
@@ -623,12 +678,11 @@ class Scheduler:
                 return
             await v.inspect(self, task, before, result, discrepancy, folder)
             deferred = None
-            async with self.trial(task, folder, before, result) as after:
+            async with self.trial(task, folder, before, result):
                 checks = folder / "checks"
                 checks.mkdir()
                 if self.build_check and self.build_check not in task["checks"]:
                     await self.run_check(self.build_check, checks)
-                await self.guard_owners(task, after, checks / "owners", {self.build_check, *task["checks"]})
                 # A later missing proof is distinct from a failed regression.
                 # Retain an edit only after the originally failing check passed.
                 failed_at = task["checks"].index(failed_control)
@@ -655,6 +709,13 @@ class Scheduler:
             self.record(key, "pending", "Implementation changed. Reassess coverage.")
         except EvidenceUnavailable as exc:
             self.record(key, "evidence", exc)
+        except AlreadyBroken as exc:
+            self.guard()
+            if (key, exc.control) in self.excused:
+                self.fail(key, exc)  # It passes on its own and breaks again here. Do not repeat this for free.
+            else:
+                self.excused.add((key, exc.control))
+                self.record(key, "pending", exc)
         except Halted as exc:
             self.record(key, "pending", exc)
         except (PermissionError, FileNotFoundError) as exc:

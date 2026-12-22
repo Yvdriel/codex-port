@@ -217,13 +217,20 @@ def accept(project, db, key, value=None):
     put(db, f"fresh:{key}", json.dumps(value or _stamp(project, db, key), sort_keys=True))
 
 
+def touched(project, stamp, changed):
+    """Whether a verdict rests on a changed file, by name or by pattern."""
+    return any(stamp["files"][name] != value if name in stamp["files"] else
+               name in expand(project.root, stamp.get("patterns", ()))
+               for name, value in changed.items())
+
+
 @scan()
-def refresh(project, db, changed=None):
-    """Recheck all stamps on launch, or only changed inputs after a write."""
+def refresh(project, db, changed=None, broken=None):
+    """Recheck all stamps on launch, or only changed inputs after a write. Broken maps cases to a reason."""
     if changed is None:
         remember_contracts(project, db)
     verified = {row[0] for row in db.execute("SELECT id FROM jobs WHERE status='verified'")}
-    stale = {}
+    stale = dict(broken or {})
     for key in verified:
         prior = json.loads(meta(db, f"fresh:{key}") or "{}")
         if not prior:
@@ -235,9 +242,7 @@ def refresh(project, db, changed=None):
                 current = None
             if prior != current:
                 stale[key] = "Verification inputs or requirements changed."
-        elif any(prior["files"][name] != value if name in prior["files"] else
-                 name in expand(project.root, prior.get("patterns", ()))
-                 for name, value in changed.items()):
+        elif touched(project, prior, changed):
             stale[key] = "Verified input edited by another case."
     valid = verified - stale.keys()
     while True:
