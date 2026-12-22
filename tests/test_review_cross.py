@@ -273,7 +273,9 @@ class PassingOutputTests(Base):
         s = Scheduler(f.p, f.db, None)
         with f.db:
             s.hold("a")
+        s.moves["a"] = [3, set()]
         self.assertFalse(s.recheck_inputs())
+        self.assertIn("a", s.moves)
         signal_file = f.p.local / "recheck/a"
         signal_file.parent.mkdir(exist_ok=True)
         signal_file.write_text("The check no longer rewrites its source")
