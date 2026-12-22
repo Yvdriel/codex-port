@@ -2,13 +2,14 @@
 import asyncio
 import sys
 import unittest
+from unittest.mock import patch
 
 import test_port
 from test_unblocking import Base
 import test_verification
 from test_verification import plan
 from portkit import progress
-from portkit.project import event, meta, snapshot
+from portkit.project import event, gaps, meta, snapshot
 from portkit.scheduler import Scheduler
 from portkit.verification import save
 
@@ -135,6 +136,76 @@ class FinalTests(FinalBase):
         self.verify("a")
         self.assertTrue(self.final())
         self.assertEqual(meta(self.f.db, "phase"), "complete")
+
+    def restored(self, code):
+        """Check b breaks the input of a, and the later check c restores it. Each passes on its own."""
+        (self.f.root / "shared").write_text("good")
+        self.add("b", "Path('shared').write_text('bad')")
+        self.add("a", f"if Path('shared').read_text() != 'good': raise SystemExit({code})", needs=["c"],
+                 inputs=["shared"] if code == 77 else [])
+        self.add("c", "Path('shared').write_text('good')", needs=["b"])
+        self.scheduler()
+
+    def loop(self):
+        with patch("portkit.scheduler.uniform", return_value=0):
+            asyncio.run(asyncio.wait_for(self.s.loop(), 20))
+
+    def test_case_that_fails_only_in_the_final_run_parks(self):
+        for code in (1, 77):
+            with self.subTest(code=code):
+                self.setUp()
+                self.restored(code)
+                self.loop()
+                self.assertEqual(self.statuses(), dict(a="blocked", b="verified", c="verified"))
+                self.assertEqual(self.runs("b"), 3)
+                self.assertEqual(meta(self.f.db, "phase"), "blocked")
+                gap, = gaps(self.f.p, self.f.db)
+                self.assertEqual(gap["gaps"][0]["kind"], "conflict")
+                self.assertIn("a failed in 3 final runs", gap["gaps"][0]["detail"])
+
+    def test_output_of_the_failing_check_does_not_wake_its_parked_case(self):
+        for code in (1, 77):
+            with self.subTest(code=code):
+                self.setUp()
+                (self.f.root / "shared").write_text("good")
+                self.add("c", "Path('shared').write_text('good')")
+                self.add("b", "Path('shared').write_text('bad')")
+                self.add("a", f"if Path('shared').read_text() != 'good': raise SystemExit({code})", inputs=["a.runs"])
+                self.f.p.items["a"]["checks"] = ["c", "a"]
+                self.scheduler()
+                self.loop()
+                self.assertEqual(self.statuses(), dict(a="blocked", b="verified", c="verified"))
+                self.assertEqual(self.runs("b"), 3)
+                (self.f.root / "a.runs").write_text("supplied")
+                self.assertTrue(self.s.recheck_inputs())
+
+    def test_new_evidence_still_wakes_a_case_that_the_final_run_parked(self):
+        self.restored(77)
+        self.loop()
+        self.assertFalse(self.s.recheck_inputs())
+        (self.f.root / "shared").write_text("good")
+        self.assertTrue(self.s.recheck_inputs())
+        self.assertEqual(self.statuses()["a"], "pending")
+
+    def test_retained_repair_restarts_the_count_of_final_failures(self):
+        self.add("a", "raise SystemExit(1)", files=["a.txt"])
+        self.scheduler()
+        for _ in range(2):
+            self.assertFalse(self.final())
+            self.assertEqual(self.statuses(), dict(a="retry"))
+            self.verify("a")
+
+        async def repair():
+            result = dict(outcome="proposed", summary="Repair", edits=[dict(path="a.txt", old="", new="fixed")])
+            folder = self.f.p.local / "runs" / "repair"
+            async with self.s.trial(self.f.p.items["a"], folder, {"a.txt": None}, result):
+                pass
+
+        asyncio.run(repair())
+        for status in ("retry", "retry", "blocked"):
+            self.verify("a")
+            self.assertFalse(self.final())
+            self.assertEqual(self.statuses(), dict(a=status))
 
 
 class FinalEvidenceTests(FinalBase):

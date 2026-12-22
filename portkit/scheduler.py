@@ -105,6 +105,7 @@ class Scheduler:
         self.outages = {}  # Per case, consecutive quota errors. They say nothing about the case itself.
         self.judged = {}  # Per case, the tracked inputs its current check batch started from.
         self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs. "" is final() and lasts.
+        self.regressed = Counter()  # Per check, final runs it failed since the last retained repair.
         self.held = {}  # Per case parked for moving inputs, the recheck signal it saw. Only a new one reopens it.
         self.signals = {}  # Per case, the recheck signal at the start of its current check batch.
         self.preparing = set()
@@ -390,6 +391,7 @@ class Scheduler:
                     if data.pop("turns", 0) or lent:
                         put(self.db, v.state_key(self.p, key), json.dumps(data))
                     self.moves.pop(key, None)
+                    self.regressed.clear()
                     self.progressed()
                 (self.p.local / "integration.json").unlink()
             except BaseException:
@@ -706,9 +708,20 @@ class Scheduler:
             except Exception as exc:
                 self.guard_plan()  # A changed plan is no verdict on a case. STOP waits until this one is saved.
                 broken.append(key)
+                self.regressed[key] += 1
+                # Its cases passed on their own after each earlier failure, without a repair.
+                stuck = self.regressed[key] >= 3
                 with freshness.scan():
                     for k in cases:
-                        if isinstance(exc, v.Request):
+                        if stuck:
+                            # Output this check wrote just now is no reason to wake the case. Later changes are.
+                            self.reopened[k] = set(self.generated)
+                            self.fail(k, f"{key} failed in {self.regressed[key]} final runs without a retained repair, "
+                                      f"but passes when {k} runs alone. Check whether another check changes what it "
+                                      f"reads. Then write .port/local/recheck/{k}. {exc}",
+                                      permanent=True, kind="conflict")
+                            del self.reopened[k]
+                        elif isinstance(exc, v.Request):
                             self.record(k, "pending", "Review integrated results again")
                         elif isinstance(exc, EvidenceUnavailable):
                             self.record(k, "evidence", exc)
@@ -722,8 +735,10 @@ class Scheduler:
                     for k in children:
                         self.record(k, "pending", "Prerequisite reopened")
                     opened |= children
-                if not isinstance(exc, (v.Request, EvidenceUnavailable, ValueError)):
-                    break  # A broken tool would fail every later check too.
+                # A broken tool would fail every later check too. A later check could restore what a stuck one
+                # reads, which would wake its cases for another round.
+                if stuck or not isinstance(exc, (v.Request, EvidenceUnavailable, ValueError)):
+                    break
         if broken:
             # Keep the moved names. Output that breaks its own reader would otherwise count as new every round.
             self.record("", "running", f"Reopened {', '.join(broken)} after integration")
