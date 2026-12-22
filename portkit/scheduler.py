@@ -104,7 +104,7 @@ class Scheduler:
         self.reopened = {}  # Per case, the check output that reopened it since the last progress.
         self.outages = {}  # Per case, consecutive quota errors. They say nothing about the case itself.
         self.judged = {}  # Per case, the tracked inputs its current check batch started from.
-        self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs.
+        self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs. "" is final().
         self.held = {}  # Per case parked for moving inputs, the recheck signal it saw. Only a new one reopens it.
         self.signals = {}  # Per case, the recheck signal at the start of its current check batch.
         self.preparing = set()
@@ -140,6 +140,9 @@ class Scheduler:
     def guard(self):
         if self.p.stop.exists():
             raise asyncio.CancelledError
+        self.guard_plan()
+
+    def guard_plan(self):
         if self.timestamps() != self.inputs:
             require(Project(self.p.root).version == self.p.version, "Plan changed while running")
             self.inputs = self.timestamps()
@@ -669,40 +672,65 @@ class Scheduler:
         detail = ", ".join(f"{count} {kind}" for kind, count in kinds.most_common())
         return f"{len(parked)} parked ({detail or 'see notes'}), {pending} await prerequisites."
 
+    def tracked(self):
+        """Every input the verified cases rest on."""
+        freshness.forget()
+        found = {}
+        with freshness.scan():
+            for key in self.p.items:
+                found.update(freshness.stamp(self.p, self.db, key)["files"])
+        return found
+
     async def final(self):
+        """Run every check once and report all regressions together."""
         folder = self.p.local / "runs" / uuid4().hex
         folder.mkdir(parents=True)
         self.record("", "checking", "Integrated acceptance run")
-        files = {f for t in self.p.tasks for f in t["files"]}
-        before = hashes(self.p, files)
+        before = self.tracked()
         keys = dict.fromkeys(k for t in self.p.tasks for k in t["checks"])
+        opened, broken = set(), []
         for key in keys:
             self.guard()
-            self.observed.clear()
-            progress.observe(self, *(k for k, t in self.p.items.items() if key in t["checks"]))
+            # A reopened case runs all its checks again itself. A gate also reads the logs of its earlier checks.
+            cases = {k for k, t in self.p.items.items() if key in t["checks"]} - opened
+            if not cases:
+                continue
+            # A parked case wakes on what it saw. Later checks no longer count as its own.
+            self.observed = {k: dict(seen, owner=None) for k, seen in self.observed.items() if k in opened}
+            progress.observe(self, *cases)
             try:
                 await self.control(key, folder)
             except Exception as exc:
-                failed = {k for k, t in self.p.items.items() if key in t["checks"]}
+                self.guard_plan()  # A changed plan is no verdict on a case. STOP waits until this one is saved.
+                broken.append(key)
                 with freshness.scan():
-                    for k in failed:
+                    for k in cases:
                         if isinstance(exc, v.Request):
                             self.record(k, "pending", "Review integrated results again")
                         elif isinstance(exc, EvidenceUnavailable):
                             self.record(k, "evidence", exc)
                         else:
                             self.fail(k, exc)
+                opened |= cases
                 while True:
-                    children = {k for k, t in self.p.items.items() if failed.intersection(t["needs"])} - failed
+                    children = {k for k, t in self.p.items.items() if opened.intersection(t["needs"])} - opened
                     if not children:
                         break
                     for k in children:
                         self.record(k, "pending", "Prerequisite reopened")
-                    failed.update(children)
-                self.record("", "running", f"Reopened {key} after integration")
-                return False
+                    opened |= children
+                if not isinstance(exc, (v.Request, EvidenceUnavailable, ValueError)):
+                    break  # A broken tool would fail every later check too.
+        if broken:
+            self.moves.pop("", None)
+            self.record("", "running", f"Reopened {', '.join(broken)} after integration")
+            return False
         self.guard()
-        require(hashes(self.p, files) == before, "Files changed during final checks")
+        if moved := progress.unseen(self, "", before, self.tracked()):
+            names = ", ".join(sorted(moved)[:4])
+            require(self.moves[""][0] < 2, f"Files changed during final checks: {names}")
+            self.record("", "running", f"Inputs changed during final checks: {names}. Run them once more.")
+            return False
         require(not self.db.execute("SELECT 1 FROM jobs WHERE status!='verified' LIMIT 1").fetchone(),
                 "An integrated case is still open")
         self.record("", "complete", f"All checks passed. Evidence in runs/{folder.name}")

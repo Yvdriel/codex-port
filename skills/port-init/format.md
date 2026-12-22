@@ -171,7 +171,8 @@ it. The runner must validate the digest, paired inputs and observations.
 This header grants no permission to launch a reference.
 
 The manifest alone never counts as proof. The integrated pass reruns measurements
-and reopens invalidated reviews before completion.
+and reopens all invalidated reviews in one pass before completion. An input that
+changes during that pass repeats it once.
 
 ## Existing projects
 
