@@ -153,6 +153,21 @@ class FinalEvidenceTests(FinalBase):
         self.assertEqual((case["status"], case["failures"]), ("retry", 1))
         self.assertFalse((f.root / "runs").exists())
 
+    def test_capture_edited_after_its_gate_is_checked_again(self):
+        f = self.f
+        name = ".port/local/references/original/abc/raw.bin"
+        raw = f.root / name
+        raw.parent.mkdir(parents=True)
+        (raw.parent / "hashes.json").write_text("{}")
+        raw.write_text("one")
+        (f.root / "manual").touch()
+        save(f.p, f.db, "demo", dict(plan=plan(checks=["original"], test=""), round=1, approved="stamp"))
+        self.add("b", f"Path({name!r}).write_text('two')")
+        self.s = Scheduler(f.p, f.db)
+        self.assertFalse(self.final())
+        self.assertIn(name, snapshot(f.p, f.db)["events"][0]["note"])
+        self.assertTrue(self.final())
+
     def test_final_keeps_failure_kinds_apart(self):
         f = self.f
         self.add("missing", "raise SystemExit(77)")

@@ -677,8 +677,11 @@ class Scheduler:
         freshness.forget()
         found = {}
         with freshness.scan():
-            for key in self.p.items:
-                found.update(freshness.stamp(self.p, self.db, key)["files"])
+            for key, task in self.p.items.items():
+                stamp = freshness.stamp(self.p, self.db, key)
+                found.update(stamp["files"])
+                if "review" in stamp:  # The approval also covers captures. List them by name.
+                    found.update(v.plan_captures(self.p, task, v.state(self.p, self.db, key)["plan"]))
         return found
 
     async def final(self):
