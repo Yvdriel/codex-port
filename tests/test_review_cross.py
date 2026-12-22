@@ -16,7 +16,7 @@ from portkit import freshness, progress
 from portkit.integration import reconcile
 from portkit.project import event, meta, snapshot
 from portkit.scheduler import Scheduler, execute
-from portkit.verification import state
+from portkit.verification import save, state
 from portkit.worker import run_worker
 
 BLOCKED = dict(outcome="blocked", summary="The counter must be one", edits=[])
@@ -122,6 +122,162 @@ class MovedInputTests(Base):
         self.assertEqual((f.calls, result["tasks"][0]["status"]), (["implementation"], "evidence"))
         checks = f.db.execute("SELECT COUNT(*) FROM events WHERE note='Checking current behavior'").fetchone()[0]
         self.assertEqual(checks, 1)
+
+
+class InputsDuringCheckTests(Base):
+    """A pass counts only for the inputs its check batch started with."""
+
+    def setUp(self):
+        f = self.f = self.fixture(test_port.TestProject)
+        for name in ("data.txt", "b.txt"):
+            (f.root / name).write_text("old")
+        f.p.checks["counter"]["inputs"] = ["data.txt", "b.txt"]
+        f.p.items["b"]["files"] = ["b.txt"]
+        self.calls = 0
+
+    def scheduler(self, *names):
+        """Each name is a file somebody edits right after the next passing check."""
+        left = list(names)
+
+        async def worker(*args):
+            self.calls += 1
+            return FIX
+        s = Scheduler(self.f.p, self.f.db, worker)
+        real = s.run_check
+
+        async def run_check(*args, **kwargs):
+            result = await real(*args, **kwargs)
+            if left and (name := left.pop(0)):
+                (self.f.root / name).write_text(f"edit {len(left)}")
+            return result
+        s.run_check = run_check
+        return s
+
+    def attempt(self, s, key="a"):
+        row = self.f.db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+        asyncio.run(s.attempt(self.f.p.items[key], row))
+        return self.f.db.execute("SELECT status,note FROM jobs WHERE id=?", (key,)).fetchone()
+
+    def counter(self, value):
+        (self.f.root / "counter.txt").write_text(value)
+
+    def test_edit_during_a_passing_check_is_not_verified(self):
+        self.counter("1")
+        s = self.scheduler("data.txt")
+        status, note = self.attempt(s)
+        self.assertEqual(status, "pending")
+        self.assertIn("data.txt", note)
+        self.assertFalse(meta(self.f.db, "fresh:a"))
+        self.assertEqual(self.attempt(s)["status"], "verified")
+        saved = json.loads(meta(self.f.db, "fresh:a"))["files"]
+        self.assertEqual(saved["data.txt"], freshness.file_hash(self.f.root / "data.txt"))
+        self.assertEqual(self.calls, 0)
+
+    def test_edit_during_a_trial_keeps_the_repair_and_rechecks(self):
+        s = self.scheduler("data.txt")
+        self.assertEqual(self.attempt(s)["status"], "pending")
+        self.assertEqual((self.f.root / "counter.txt").read_text(), "1")
+        self.assertFalse(meta(self.f.db, "fresh:a"))
+        self.assertEqual(self.attempt(s)["status"], "verified")
+        self.assertEqual(self.calls, 1)
+
+    def test_check_output_is_accepted_the_second_time_despite_other_progress(self):
+        self.counter("1")
+        s = self.scheduler("data.txt", "data.txt")
+        self.assertEqual(self.attempt(s)["status"], "pending")
+        with s.db:
+            s.progressed()
+        self.assertEqual(self.attempt(s)["status"], "verified")
+
+    def test_own_retained_repair_starts_a_new_count(self):
+        s = self.scheduler("data.txt", "data.txt", "data.txt")
+        self.counter("1")
+        self.assertEqual(self.attempt(s)["status"], "pending")
+        self.counter("0")
+        self.assertEqual(self.attempt(s)["status"], "pending")
+        self.assertEqual(self.attempt(s)["status"], "verified")
+
+    def test_edited_source_is_never_excused_and_parks_after_three_moves(self):
+        self.counter("1")
+        s = self.scheduler("b.txt", "b.txt", None)
+        for status in ("pending", "pending", "verified"):
+            self.assertEqual(self.attempt(s)["status"], status)
+        with self.f.db:
+            event(self.f.db, "a", "pending", "Again")
+            self.f.db.execute("DELETE FROM meta WHERE key='fresh:a'")
+        s = self.scheduler("b.txt", "b.txt", "b.txt")
+        for status in ("pending", "pending", "blocked"):
+            self.assertEqual(self.attempt(s)["status"], status)
+        self.assertEqual(json.loads(meta(self.f.db, f"gap:{self.f.p.version}:a"))[0]["kind"], "conflict")
+        self.assertFalse(meta(self.f.db, "fresh:a"))
+
+    def test_lent_module_does_not_look_edited_because_its_imports_join_the_stamp(self):
+        f = self.f
+        (f.root / "lib").mkdir()
+        (f.root / "lib/engine.py").write_text("import helper\nVALUE = 0\n")
+        (f.root / "lib/helper.py").write_text("")
+        (f.root / "test.py").write_text(
+            "from pathlib import Path\nif 'VALUE = 1' in Path('lib/engine.py').read_text(): print('ONE PASS')\n")
+        f.p.items["b"].update(needs=[], files=["lib/engine.py"])
+        s = self.scheduler()
+        save(f.p, f.db, "a", dict(borrow=["lib/engine.py"], actions=["Set it"]))
+        s.borrowed["a"] = ["lib/engine.py"]
+
+        async def worker(*args):
+            return dict(FIX, edits=[dict(path="lib/engine.py", old="VALUE = 0", new="VALUE = 1")])
+        s.worker = worker
+        self.assertEqual(self.attempt(s)["status"], "verified")
+        self.assertIn("lib/helper.py", json.loads(meta(f.db, "fresh:a"))["files"])
+
+
+class PassingOutputTests(Base):
+    """A passing check that keeps writing tracked files must not hold the run."""
+
+    def finish(self, body, files=("counter.txt",)):
+        f = self.fixture(test_port.TestProject)
+        (f.root / "counter.txt").write_text("1")
+        (f.root / "out").mkdir()
+        (f.root / "test.py").write_text("import os, time\nfrom pathlib import Path\n" + body + "print('ONE PASS')\n")
+        f.p.checks["counter"]["inputs"] = ["build.bin", "out/*.txt"]
+        for item in f.p.tasks:
+            item["files"] = list(files)
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", None), 15))
+        self.assertLessEqual(f.db.execute("SELECT max(attempt) FROM jobs").fetchone()[0], 4)
+        return f
+
+    def test_rewritten_and_uniquely_named_output_completes(self):
+        for body in ("Path('build.bin').write_text(str(os.getpid()))\n"
+                     "Path(f'out/{time.time_ns()}.txt').write_text('x')\n",
+                     "for old in Path('out').iterdir(): old.unlink()\n"
+                     "Path(f'out/{time.time_ns()}.txt').write_text('x')\n"):
+            with self.subTest(body=body):
+                f = self.finish(body)
+                self.assertEqual(meta(f.db, "phase"), "complete")
+
+    def test_check_that_rewrites_source_parks_instead_of_looping(self):
+        f = self.finish("Path('build.bin').write_text(str(os.getpid()))\n", ("counter.txt", "build.bin"))
+        self.assertEqual(meta(f.db, "phase"), "blocked")
+        self.assertEqual(json.loads(meta(f.db, f"gap:{f.p.version}:a"))[0]["kind"], "conflict")
+
+    def test_receipts_and_edits_between_rounds_cost_no_extra_check(self):
+        f = self.fixture(test_verification.VerificationTests)
+        script = f.root / "run.py"
+        script.write_text(script.read_text().replace("if key == 'proof':\n", """if key == 'proof':
+    folder = Path('.port/local/comparisons/demo')
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'actual.json').write_text(str(os.getpid()))
+"""))
+        (f.root / "shared.txt").write_text("old")
+        f.p.checks["proof"]["inputs"] = ["shared.txt"]
+        answers = [plan(), verdict()]
+
+        async def worker(p, task, *args):
+            if task["assignment"] == "plan":
+                (f.root / "shared.txt").write_text("repaired by another case")
+            return answers.pop(0)
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", worker), 15))
+        self.assertEqual(meta(f.db, "phase"), "complete")
+        self.assertFalse(f.db.execute("SELECT 1 FROM events WHERE note LIKE 'Inputs changed during%'").fetchone())
 
 
 class RewrittenInputTests(Base):

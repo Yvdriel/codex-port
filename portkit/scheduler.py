@@ -103,6 +103,8 @@ class Scheduler:
         self.generated = {}  # Per input, the content a check last wrote.
         self.reopened = {}  # Per case, the check output that reopened it since the last progress.
         self.outages = {}  # Per case, consecutive quota errors. They say nothing about the case itself.
+        self.judged = {}  # Per case, the tracked inputs its current check batch started from.
+        self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs.
         self.preparing = set()
         self.prepared = set()
         self.trial_files = ()
@@ -242,8 +244,19 @@ class Scheduler:
                 if not self.ready(self.p.items[key]):
                     event(self.db, key, "pending", "Prerequisite changed during verification")
                     return
+                freshness.forget()
+                before, stamp = self.judged.pop(key, None), freshness.stamp(self.p, self.db, key)
+                if before is not None and (moved := progress.unseen(self, key, before, stamp["files"])):
+                    note = f"Inputs changed during verification: {', '.join(sorted(moved)[:4])}"
+                    if self.moves[key][0] < 3:
+                        event(self.db, key, "pending", f"{note}. Recheck.")
+                    else:
+                        note = f"{note}. Repeated {self.moves[key][0]} times."
+                        self.park(key, "blocked", note, [v.gap("conflict", note)])
+                    return
+                self.moves.pop(key, None)
                 self.release(key)
-                freshness.accept(self.p, self.db, key)
+                freshness.accept(self.p, self.db, key, stamp)
                 self.db.execute("DELETE FROM meta WHERE key=?", (f"gap:{self.p.version}:{key}",))
                 self.outages.pop(key, None)
                 self.progressed()
@@ -251,6 +264,14 @@ class Scheduler:
                 self.park(key, status, message)
                 return
             event(self.db, key, status, message)
+
+    def judge(self, key, lent=()):
+        """Remember what the next checks read. A pass is saved only while that still holds."""
+        freshness.forget()
+        try:
+            self.judged[key] = freshness.stamp(self.p, self.db, key, lent)["files"]
+        except (OSError, KeyError, ValueError):
+            self.judged[key] = {}  # Unreadable now. A pass has to run again.
 
     def ready(self, task):
         return all(self.db.execute("SELECT status FROM jobs WHERE id=?", (key,)).fetchone()[0]
@@ -341,15 +362,19 @@ class Scheduler:
             try:
                 self.record(key, "checking", result["summary"])
                 self.trial_files = tuple(after)
+                lent = set(after).intersection(task.get("borrowed", ()))
+                if not early:
+                    self.judge(key, lent)
                 yield after
                 self.guard()
                 require(hashes(self.p, after) == after, "Concurrent implementation change")
                 with self.db:
                     freshness.refresh(self.p, self.db, changed=after)
-                    if lent := set(after).intersection(task.get("borrowed", ())):
+                    if lent:
                         data = v.state(self.p, self.db, key)
                         data["lent"] = sorted(lent.union(data.get("lent", ())))
                         put(self.db, v.state_key(self.p, key), json.dumps(data))
+                    self.moves.pop(key, None)
                     self.progressed()
                 (self.p.local / "integration.json").unlink()
             except BaseException:
@@ -509,6 +534,7 @@ class Scheduler:
                         self.guard()
                         if not number:
                             progress.observe(self, key)
+                        self.judge(key)
                         await self.verify(task, folder / ("precheck" if not number else f"recheck-{number}"))
                 except v.Request as request:
                     number += 1

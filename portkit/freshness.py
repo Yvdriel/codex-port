@@ -185,7 +185,7 @@ def contract(p, task):
     return digest(json.dumps([p.config["game"], task, checks, rules], sort_keys=True).encode())
 
 
-def _stamp(project, db, key):
+def _stamp(project, db, key, lent=()):
     task = project.items[key]
     if db.execute("SELECT evidence FROM jobs WHERE id=?", (key,)).fetchone()[0] == "baseline.json":
         inputs = json.loads(meta(db, f"baseline-inputs:{key}") or "[]")
@@ -193,7 +193,7 @@ def _stamp(project, db, key):
     data = json.loads(meta(db, f"verify:{project.version}:{key}") or "{}")
     extra = {c for step in data.get("plan", {}).get("steps", []) for c in step["checks"]}
     # A repair in borrowed source holds only while that source stays the same.
-    judged = dict(task, files=[*task["files"], *data.get("lent", ())])
+    judged = dict(task, files=[*task["files"], *data.get("lent", ()), *lent])
     stamp = dict(contract=contract(project, task), files=sources(project, judged, extra))
     if globs := patterns(project, task, extra):
         stamp["patterns"] = globs
@@ -209,9 +209,12 @@ def _stamp(project, db, key):
     return stamp
 
 
-def accept(project, db, key):
+stamp = _stamp
+
+
+def accept(project, db, key, value=None):
     """Called in the same transaction as the verified event."""
-    put(db, f"fresh:{key}", json.dumps(_stamp(project, db, key), sort_keys=True))
+    put(db, f"fresh:{key}", json.dumps(value or _stamp(project, db, key), sort_keys=True))
 
 
 @scan()

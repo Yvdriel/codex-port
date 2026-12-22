@@ -166,6 +166,26 @@ def news(s, key, now):
     return fresh
 
 
+def unseen(s, key, before, now):
+    """Tracked inputs that moved while the case's checks ran, so a pass may not cover them.
+
+    A check may write its receipts. Other output may differ on every run, so the same name
+    counts only once. Source that a case owns is never check output.
+    """
+    receipt = LOCAL + "comparisons/"
+    moved = {name for name in before.keys() | now.keys() if before.get(name) != now.get(name)
+             and (not name.startswith(receipt) or name.endswith("/review.json"))}
+    source = moved.intersection(name for task in s.p.tasks for name in task["files"])
+    # A check may name its output differently on every run. Files that come and go count as one.
+    output = {name if name in before and name in now else "" for name in moved - source}
+    seen = s.moves.setdefault(key, [0, set()])
+    if not source and output <= seen[1]:
+        return set()
+    seen[0] += 1
+    seen[1].update(output)
+    return moved
+
+
 @freshness.scan()
 def parked(s, key):
     moved = set()
