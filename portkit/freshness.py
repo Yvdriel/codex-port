@@ -177,9 +177,11 @@ def contract(p, task):
         names.add(cfg["runner"])
     checks = {name: p.checks[name] for name in names}
     rules = {name: cfg.get(name) for name in ("guide", "runner", "paired_marker")}
+    # The rest only when set, so existing projects keep their verdicts.
     if cfg.get("prober"):
-        # Only when set, so existing projects keep their verdicts.
         rules["prober"] = [cfg["prober"], p.checks[cfg["prober"]]]
+    if p.config.get("exact_markers"):
+        rules["exact_markers"] = True
     return digest(json.dumps([p.config["game"], task, checks, rules], sort_keys=True).encode())
 
 

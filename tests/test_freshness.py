@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from portkit.freshness import accept, refresh, sources
+from portkit.freshness import accept, contract, refresh, sources
 from portkit.project import Project, digest, event, meta, put
 
 
@@ -109,6 +109,17 @@ pass="OK"
         self.profile = self.profile.replace('pass="OK"', 'pass="STRONGER"')
         self.initialize()
         self.assertEqual(self.statuses(), dict(a="verified", b="verified", c="verified", d="pending"))
+
+    def test_exact_marker_rule_rechecks_only_when_enabled(self):
+        task = self.p.items["a"]
+        before = contract(self.p, task)
+        self.profile = "exact_markers=false\n" + self.profile
+        self.initialize()
+        self.assertEqual(contract(self.p, task), before)
+        self.assertEqual(set(self.statuses().values()), {"verified"})
+        self.profile = self.profile.replace("exact_markers=false", "exact_markers=true")
+        self.initialize()
+        self.assertEqual(set(self.statuses().values()), {"pending"})
 
     def test_deleted_case_retains_spend_without_reusing_old_verdict(self):
         task = self.tasks.pop()
