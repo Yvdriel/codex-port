@@ -596,7 +596,14 @@ async def evaluate(s, task, folder, missing):
             for control in step["checks"]:
                 if control not in logs:
                     s.guard()
-                    log = await s.run_check(control, case)
+                    try:
+                        log = await s.run_check(control, case)
+                    except EvidenceUnavailable as exc:
+                        if s.trial_files or any(item["kind"] == "environment" for item in exc.gaps):
+                            raise
+                        # The plan chose this check. Another one or a probe may measure the same fields.
+                        raise Request("plan", missing=f"Step {i} chose {control}, which has no usable result: {exc}. "
+                                      "Measure its fields without that check.", experiments=receipts, logs=logs) from exc
                     logs[control] = str(log.relative_to(p.root))
             if step["test"]:
                 s.guard()

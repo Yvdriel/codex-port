@@ -332,6 +332,17 @@ print("CAPTURED")
         (f.p.local / "probe-2.json").write_text('{"check": "probe"}')
         self.assertEqual(leases(f.p)[-1], "probe-2.json")
 
+    def test_a_chosen_check_without_a_result_goes_back_to_the_planner(self):
+        f = self.f
+        f.p.checks["original"] = {"argv": [sys.executable, "-c", "import sys; print('runs differ'); sys.exit(77)"],
+                                  "pass": "PAIRED", "unavailable_exit": 77}
+        f.p.items["demo"]["references"] = ["original"]
+        chosen = plan()
+        chosen["steps"][0]["checks"] = ["original"]
+        result = f.simulate([dict(chosen, gaps=[], probes=[]), dict(plan(), gaps=[], probes=[]), verdict()])
+        self.assertEqual((result["phase"], f.calls), ("complete", ["plan", "plan", "review"]))
+        self.assertIn("Step 1 chose original, which has no usable result", self.requests()[1]["missing"])
+
     def test_a_requested_probe_runs_outside_the_check_batch(self):
         f, seen = self.f, []
         real = Scheduler.probe
