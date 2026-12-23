@@ -123,6 +123,7 @@ class Scheduler:
         self.probes = asyncio.LifoQueue()
         for i in range(parallel["lanes"]):
             self.probes.put_nowait(f"probe-{i + 1}.json")
+        self.searched = set()  # Comparisons that miss no recording. Any edit ends that.
         self.captured = set()  # Per comparison, the items recorded in this launch.
         self.unrecorded = {}  # The same for a recording that failed just before its comparison runs.
         self.slots = asyncio.Semaphore(project.pool)
@@ -435,6 +436,7 @@ class Scheduler:
             with progress.own(self):
                 after = apply(self.p, task, before, result, folder)
             freshness.forget()
+            self.searched.clear()
             require(after, "Empty implementation")
             try:
                 self.record(key, "checking", result["summary"])
@@ -469,6 +471,7 @@ class Scheduler:
                 with progress.own(self):
                     restore(self.p)
                 freshness.forget()
+                self.searched.clear()
                 self.trial_files = ()
                 if isinstance(exc, Regression):
                     await self.recheck_restored(exc, folder / "checks" / "restored")
@@ -482,7 +485,11 @@ class Scheduler:
         async with self.lanes[lane]:
             self.guard()
             with progress.checking(self, lane == "check.json" or key in cfg.get("references", ())):
-                log = await check(self.p, key, folder, changed=self.trial_files, **kwargs)
+                try:
+                    log = await check(self.p, key, folder, changed=self.trial_files, **kwargs)
+                except EvidenceUnavailable:
+                    self.searched.discard(key)  # Someone may have edited the source by hand.
+                    raise
         self.ran.add(key)
         return log
 
@@ -534,11 +541,14 @@ class Scheduler:
             if idle:
                 await idle()
             async with batch or nullcontext():
+                if key in self.searched:
+                    return
                 log = await self.recorder(0, key, folder)
-            with log.open(errors="replace") as stream:
-                item = next((line[12:].strip() for line in stream if line.startswith("PORT_RECORD ")), None)
-            if item is None:
-                return
+                with log.open(errors="replace") as stream:
+                    item = next((line[12:].strip() for line in stream if line.startswith("PORT_RECORD ")), None)
+                if item is None:
+                    self.searched.add(key)  # Inside the batch, so no edit came in between.
+                    return
             if not batch and (failed := self.unrecorded.pop((key, item), None)):
                 raise failed  # It failed moments ago, before this batch.
             if item in seen:

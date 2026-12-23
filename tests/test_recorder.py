@@ -105,6 +105,35 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(self.recorded(), ["x", "y", "z"])
         self.assertEqual(result["recording"], "")
 
+    def searches(self):
+        return [name for key, name, _ in self.log if key == "collect"]
+
+    def test_cases_search_a_complete_comparison_once(self):
+        self.project(("one", ["ref.a"], []), ("two", ["ref.a"], ["one"]))
+        self.missing["ref.a"] = ["x"]
+        self.only_cases()
+        tasks, _ = self.run_port()
+        self.assertEqual({t["status"] for t in tasks.values()}, {"verified"})
+        self.assertEqual((self.recorded(), self.searches()), (["x"], ["ref.a"] * 2))
+
+    def test_an_edit_searches_again(self):
+        self.project(("one", ["plain", "ref.a"], []))
+        self.only_cases()
+
+        async def failing():
+            raise ValueError("counter differs")
+
+        async def turn(task):
+            if task.get("assignment") == "diff":
+                return dict(verdict="accept", summary="Fine")
+            self.assertEqual(self.searches(), ["ref.a"])
+            del self.during["plain"]
+            self.missing["ref.a"] = ["new"]
+            return dict(outcome="proposed", summary="Count", edits=[dict(path="one", old="0", new="1")])
+        self.during["plain"], self.turn = failing, turn
+        tasks, _ = self.run_port()
+        self.assertEqual((tasks["one"]["status"], self.recorded()), ("verified", ["new"]))
+
     def test_a_saved_comparison_does_not_wait_for_another_recording(self):
         self.project(("one", ["ref.a"], []), ("two", ["ref.b"], []))
         self.missing["ref.a"] = ["x"]
