@@ -207,6 +207,8 @@ async def check(project, key, folder, *, spec_path=None, changed=()):
     require(not lease.exists(), "Outstanding check. Reconcile before continuing.")
     env = {**os.environ, "CODEX_PORT_CHECK": key, "CODEX_PORT_LEASE": lease.name}
     env.pop("CODEX_PORT_CHANGED_FILES", None)
+    # Claude Code sets this. Wine then no longer finds a program in its working directory.
+    env.pop("NoDefaultCurrentDirectoryInExePath", None)
     if changed:
         env["CODEX_PORT_CHANGED_FILES"] = json.dumps(sorted(changed))
     env.pop("CODEX_PORT_SPEC", None)

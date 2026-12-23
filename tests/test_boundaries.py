@@ -46,6 +46,13 @@ class Boundaries(unittest.TestCase):
         os.kill(pid, signal.SIGKILL)
         self.fail("Background child outlived its successful check")
 
+    def test_check_finds_programs_in_its_working_directory(self):
+        f = self.fixture()
+        (f.root / "test.py").write_text(
+            "import os\nassert 'NoDefaultCurrentDirectoryInExePath' not in os.environ\nprint('ONE PASS')\n")
+        with patch.dict(os.environ, {"NoDefaultCurrentDirectoryInExePath": "1"}):
+            asyncio.run(check(f.p, "counter", f.p.local))
+
     def test_status_omits_dashboard_after_publisher_killed(self):
         f = self.fixture()
         code = ("from pathlib import Path\nimport time\n"
