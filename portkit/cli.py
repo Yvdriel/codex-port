@@ -12,7 +12,7 @@ import sys
 import time
 
 from .integration import group_alive
-from .project import Project, event, find_root, gaps, meta, require, snapshot
+from .project import Project, event, find_root, gaps, leases, meta, require, snapshot
 from .scheduler import UnfinishedIntegration, execute
 from .web import serve
 
@@ -41,7 +41,7 @@ def wait_for_checks(project, db):
     deadlines = {}
     while not project.stop.exists():
         live = False
-        for name in ("check.json", "offline-check.json"):
+        for name in leases(project):
             path = project.local / name
             if not path.exists():
                 continue

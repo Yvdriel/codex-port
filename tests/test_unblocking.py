@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 import test_freshness
 import test_port
@@ -13,7 +14,7 @@ from portkit.cli import ENTRY
 from portkit.freshness import accept, forget, refresh, sources
 from portkit.integration import EvidenceUnavailable, check
 from portkit.progress import reconsider, waiting_inputs
-from portkit.project import Project, event, gaps, meta, put, snapshot
+from portkit.project import Project, event, gaps, leases, meta, put, snapshot
 from portkit.scheduler import Gate, Scheduler, downstream, execute
 from portkit.verification import state, validate_plan
 
@@ -291,6 +292,57 @@ class CaptureTests(Base):
                          (saved["captures"], saved["captures"], 15))
         spec = json.loads(next((f.p.local / "runs").rglob("probe.json")).read_text())
         self.assertEqual((spec["id"], spec["capture"], spec["input"]), ("demo", "probe.demo", "count"))
+
+    def test_probes_with_the_parallel_prefix_overlap_and_leave_edits_alone(self):
+        f = self.f
+        (f.root / "probe.py").write_text("""
+import json, os, sys, time
+from pathlib import Path
+local, name = Path(".port/local"), os.environ["CODEX_PORT_LEASE"]
+assert json.loads((local / name).read_text())["check"] == "probe"
+spec = json.loads(Path(os.environ["CODEX_PORT_SPEC"]).read_text())
+mark = local / ("seen-" + spec["goal"])
+mark.write_text(name)
+if spec["script"].startswith("# clicks"):
+    end = time.time() + 10
+    while len(list(local.glob("seen-*"))) < 2:
+        if time.time() > end:
+            sys.exit("ran alone")
+        time.sleep(0.01)
+print("CAPTURED")
+""")
+        f.p.config["verification"]["parallel_probes"] = {"prefixes": ["# clicks "], "lanes": 2}
+        s = Scheduler(f.p, f.db)
+
+        async def probe(goal, script):
+            case = f.p.local / "runs" / goal
+            case.mkdir(parents=True)
+            (case / "probe.json").write_text(json.dumps(dict(goal=goal, script=script)))
+            await s.probe(case, script)
+
+        async def both():
+            await asyncio.gather(probe("a", "# clicks 1"), probe("b", "# clicks 2"))
+            await probe("c", "break")
+
+        asyncio.run(both())
+        used = [(f.p.local / f"seen-{goal}").read_text() for goal in "abc"]
+        self.assertEqual((sorted(used[:2]), used[2]), (["probe-1.json", "probe-2.json"], "check.json"))
+        self.assertEqual(leases(f.p), ["check.json", "offline-check.json"])
+        # A launch that died leaves its lease. Recovery has to see it.
+        (f.p.local / "probe-2.json").write_text('{"check": "probe"}')
+        self.assertEqual(leases(f.p)[-1], "probe-2.json")
+
+    def test_a_requested_probe_runs_outside_the_check_batch(self):
+        f, seen = self.f, []
+        real = Scheduler.probe
+
+        async def probe(s, case, script):
+            seen.append(s.readers.batches)
+            return await real(s, case, script)
+
+        with patch.object(Scheduler, "probe", probe):
+            result = f.simulate([probing(), dict(plan(), gaps=[], probes=[]), verdict()])
+        self.assertEqual((result["phase"], seen), ("complete", [0]))
 
     def test_failed_probe_gets_a_correction_and_an_unavailable_reference_parks(self):
         f = self.f

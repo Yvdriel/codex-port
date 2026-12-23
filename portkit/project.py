@@ -302,6 +302,11 @@ def gaps(project, db):
     return sorted(result, key=lambda item: (-item["downstream"], -item["direct"]))
 
 
+def leases(project):
+    """Every check lane. Probes that may run in parallel have their own."""
+    return ["check.json", "offline-check.json", *sorted(path.name for path in project.local.glob("probe-*.json"))]
+
+
 def snapshot(project, db):
     rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM jobs")}
     prefix = f"gap:{project.version}:"
@@ -326,7 +331,7 @@ def snapshot(project, db):
     phase = meta(db, "phase")
     active = phase in ("running", "checking")
     checks = []
-    for name in ("check.json", "offline-check.json"):
+    for name in leases(project):
         try:
             lease = json.loads((project.local / name).read_text())
             if lease.get("pid"):

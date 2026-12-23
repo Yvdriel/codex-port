@@ -119,6 +119,10 @@ class Scheduler:
         references = project.config.get("verification", {}).get("references")
         self.readers = Gate(4 if references else 2)
         self.recording = asyncio.Lock()
+        parallel = project.config.get("verification", {}).get("parallel_probes", {"lanes": 0})
+        self.probes = asyncio.LifoQueue()
+        for i in range(parallel["lanes"]):
+            self.probes.put_nowait(f"probe-{i + 1}.json")
         self.captured = set()  # Per comparison, the items recorded in this launch.
         self.unrecorded = {}  # The same for a recording that failed just before its comparison runs.
         self.slots = asyncio.Semaphore(project.pool)
@@ -482,6 +486,29 @@ class Scheduler:
         self.ran.add(key)
         return log
 
+    async def probe(self, case, script):
+        """Observe the reference outside a check batch, because no observation reads the checkout.
+
+        Scripts with a configured prefix do not depend on time or load, so several run at once.
+        """
+        cfg = self.p.config["verification"]
+        parallel = cfg.get("parallel_probes")
+        if not parallel or not script.startswith(tuple(parallel["prefixes"])):
+            return await self.run_check(cfg["prober"], case, spec_path=case / "probe.json")
+        lane = await self.probes.get()
+        try:
+            self.guard()
+            with progress.checking(self, True):
+                return await check(self.p, cfg["prober"], case, spec_path=case / "probe.json", lane=lane)
+        finally:
+            self.probes.put_nowait(lane)
+
+    async def observe(self, task, folder):
+        """Take the observations a plan asked for before the case joins a check batch."""
+        data = v.state(self.p, self.db, task["id"])
+        if data.get("probes") and self.p.config["verification"].get("prober"):
+            await v.capture(self, task, folder, data)
+
     async def recorder(self, step, key, folder, **details):
         """Run one of the two recorder checks. It writes nothing a case tracks, and its failure is no verdict."""
         name = self.p.config["verification"]["recorder"][step]
@@ -616,8 +643,7 @@ class Scheduler:
                 if data.get("probes"):
                     # Reference observations don't depend on this checkout. Collect them early.
                     try:
-                        async with self.readers:
-                            await v.capture(self, task, folder, data)
+                        await v.capture(self, task, folder, data)
                     except (v.Request, EvidenceUnavailable, ValueError, OSError, TimeoutError) as error:
                         note = getattr(error, "context", {}).get("missing") or error
                         self.record(key, "pending", f"Capture deferred: {str(note) or type(error).__name__}")
@@ -736,6 +762,7 @@ class Scheduler:
             number = 0
             while True:
                 try:
+                    await self.observe(task, folder / f"observe-{number}")
                     await self.record_first(task, folder / f"record-{number}")
                     async with self.readers:
                         self.guard()

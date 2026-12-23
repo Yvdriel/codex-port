@@ -135,6 +135,9 @@ results under `.port/local/references/<capture>/<digest>/` with a `hashes.json`
 manifest. Use the unavailable exit when the reference itself is missing.
 Describe the script format in the guide. Configure it only with the owner's
 explicit authorization for unattended reference runs.
+Set `parallel_probes = { prefixes = [TEXT], lanes = 1..8 }` when scripts that start
+with one of them give the same result under any load. They then run at the same
+time. `CODEX_PORT_LEASE` names the lease each one must check.
 
 An optional `recorder = ["collect", "record"]` in `[verification]` splits
 recording from comparing. Both are dedicated checks and read `CODEX_PORT_SPEC`.

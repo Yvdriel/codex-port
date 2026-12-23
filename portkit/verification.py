@@ -150,6 +150,12 @@ def validate(project):
                 and prober not in gates | set(extras) | set(refs)
                 and all(prober not in t["checks"] for t in project.tasks),
                 "Use a dedicated verification prober")
+    if (parallel := config.get("parallel_probes")) is not None:
+        require(prober and isinstance(parallel, dict) and parallel.keys() == {"prefixes", "lanes"}
+                and isinstance(parallel["prefixes"], list) and parallel["prefixes"]
+                and all(isinstance(text, str) and text.strip() for text in parallel["prefixes"])
+                and type(parallel["lanes"]) is int and 1 <= parallel["lanes"] <= 8,
+                "parallel_probes needs a prober, script prefixes and one to eight lanes")
     if guide := config.get("guide"):
         require(target(project.root, guide).is_file()
                 and all(guide not in t["files"] for t in project.tasks), "Invalid verification guide")
@@ -514,7 +520,7 @@ async def capture(s, task, folder, data):
         atomic(case / "probe.json", json.dumps(dict(id=key, capture=name, **probe)).encode())
         s.record(key, "checking", f"Capture {i}/{len(probes)} · {probe['goal']}")
         try:
-            await s.run_check(cfg["prober"], case, spec_path=case / "probe.json")
+            await s.probe(case, probe["script"])
         except EvidenceUnavailable as exc:
             missing.append((f"Probe {i} ({probe['goal']}) had no reference: {exc}", exc))
         except ValueError as exc:

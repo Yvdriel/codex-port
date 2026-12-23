@@ -5,7 +5,7 @@ import os
 import time
 from uuid import uuid4
 
-from .project import digest, require, target
+from .project import digest, leases, require, target
 from .worker import stop_process, uninterrupted
 
 
@@ -133,7 +133,7 @@ def group_alive(pid):
 
 
 def reconcile(project):
-    for name in ("check.json", "offline-check.json"):
+    for name in leases(project):
         lease = project.local / name
         if not lease.exists():
             continue
@@ -207,11 +207,11 @@ async def release(proc, lease):
     lease.unlink()
 
 
-async def check(project, key, folder, *, spec_path=None, changed=()):
+async def check(project, key, folder, *, spec_path=None, changed=(), lane=None):
     spec = project.checks[key]
     log = folder / (digest(key.encode())[:16] + ".log")
     timeout = spec.get("timeout", 300)
-    lease = project.local / lease_name(project, key)
+    lease = project.local / (lane or lease_name(project, key))
     require(not lease.exists(), "Outstanding check. Reconcile before continuing.")
     env = {**os.environ, "CODEX_PORT_CHECK": key, "CODEX_PORT_LEASE": lease.name}
     env.pop("CODEX_PORT_CHANGED_FILES", None)
