@@ -518,25 +518,34 @@ async def capture(s, task, folder, data):
     p, key = s.p, task["id"]
     cfg = p.config["verification"]
     name = capture_name(key)
-    probes = data.pop("probes")
-    # Count before launching. An interrupted run must not earn a free repeat.
-    data["probed"] = data.get("probed", 0) + len(probes)
-    save(p, s.db, key, data)
-    before = set(inventory(p))
+    total = len(data["probes"])
+    def own():
+        return {entry for entry in inventory(p) if entry.partition("/")[0] == name}
+    # A restart in between must not hide what the first probes recorded.
+    known = data.setdefault("known", sorted(own()))
     failed, missing = [], []
-    for i, probe in enumerate(probes, 1):
+    for i in range(1, total + 1):
         s.guard()
+        if data.get("probed", 0) >= PROBE_BUDGET:
+            break
+        probe = data["probes"][0]
+        # Count before launching and drop it afterwards. An interrupted probe runs again, but not for free.
+        data["probed"] = data.get("probed", 0) + 1
+        save(p, s.db, key, data)
         case = folder / key / ("probe-" + uuid4().hex[:12])
         case.mkdir(parents=True)
         atomic(case / "probe.json", json.dumps(dict(id=key, capture=name, **probe)).encode())
-        s.record(key, "checking", f"Capture {i}/{len(probes)} · {probe['goal']}")
+        s.record(key, "checking", f"Capture {i}/{total} · {probe['goal']}")
         try:
             await s.probe(case, probe["script"])
         except EvidenceUnavailable as exc:
             missing.append((f"Probe {i} ({probe['goal']}) had no reference: {exc}", exc))
         except ValueError as exc:
             failed.append(f"Probe {i} ({probe['goal']}) failed: {exc}")
-    new = sorted(entry for entry in set(inventory(p)) - before if entry.partition("/")[0] == name)
+        data["probes"] = data["probes"][1:]
+        save(p, s.db, key, data)
+    del data["probes"], data["known"]
+    new = sorted(own().difference(known))
     data["captures"] = sorted(set(data.get("captures", [])) | set(new))
     # A caller that prepares ahead drops these errors. The next planner still needs them.
     unmet = [] if new or failed or data["plan"]["steps"] else missing

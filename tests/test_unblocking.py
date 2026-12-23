@@ -16,7 +16,7 @@ from portkit.integration import EvidenceUnavailable, check
 from portkit.progress import reconsider, waiting_inputs
 from portkit.project import Project, event, gaps, leases, meta, put, snapshot
 from portkit.scheduler import Gate, Scheduler, downstream, execute
-from portkit.verification import state, validate_plan
+from portkit.verification import capture, save, state, validate_plan
 
 
 def row(field, step, evidence):
@@ -401,6 +401,35 @@ print("CAPTURED")
         task = result["tasks"][0]
         self.assertEqual((task["status"], task["gaps"][0]["kind"]), ("evidence", "environment"))
         self.assertEqual((task["verification"]["probed"], task["verification"]["captures"]), (2, []))
+
+    def test_an_interrupted_probe_runs_again_and_counts_twice(self):
+        f = self.f
+        first = probing()["probes"][0]
+        s, ran = Scheduler(f.p, f.db), []
+
+        def data():
+            return state(f.p, f.db, "demo")
+
+        async def probe(case, script):
+            ran.append(script)
+            if ran == ["one"]:
+                folder = f.p.local / "references/probe.demo" / ("a" * 64)
+                folder.mkdir(parents=True)
+                (folder / "hashes.json").write_text("{}")
+            elif len(ran) == 2:
+                raise asyncio.CancelledError
+
+        save(f.p, f.db, "demo", dict(plan=dict(plan(), probes=[]), round=2,
+                                     probes=[dict(first, script="one"), dict(first, script="two")]))
+        with patch.object(s, "probe", probe):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(capture(s, f.task, f.p.local / "runs/a", data()))
+            self.assertEqual([p["script"] for p in data()["probes"]], ["two"])
+            asyncio.run(capture(s, f.task, f.p.local / "runs/b", data()))
+        self.assertEqual(ran, ["one", "two", "two"])
+        saved = data()
+        self.assertEqual((saved["probed"], saved["round"], "probes" in saved), (3, 1, False))
+        self.assertEqual(saved["fresh_captures"], ["probe.demo/" + "a" * 64])
 
     def test_probes_are_ignored_without_a_prober_and_bounded_with_one(self):
         f = self.f
