@@ -139,6 +139,11 @@ Set `parallel_probes = { prefixes = [TEXT], lanes = 1..8 }` when scripts that st
 with one of them give the same result under any load. They then run at the same
 time. `CODEX_PORT_LEASE` names the lease each one must check.
 
+Set `offline_lanes = 1..8` in `[verification]` when offline checks can run at
+the same time in one checkout. They must share a build configuration and keep
+their output in private folders. `CODEX_PORT_LEASE` is then `offline-check.json`
+or `offline-check-<n>.json`.
+
 An optional `recorder = ["collect", "record"]` in `[verification]` splits
 recording from comparing. Both are dedicated checks and read `CODEX_PORT_SPEC`.
 `collect` gets `{"check": NAME}` and never touches the reference. If that

@@ -37,7 +37,7 @@ class RecorderTests(unittest.TestCase):
         self.p = Project(self.root)
         self.p.initialize()
 
-    async def check(self, p, key, folder, *, spec_path=None, changed=()):
+    async def check(self, p, key, folder, *, spec_path=None, changed=(), lane=None):
         spec = json.loads(Path(spec_path).read_text()) if spec_path else {}
         self.log.append((key, spec.get("check"), spec.get("item")))
         folder.mkdir(parents=True, exist_ok=True)

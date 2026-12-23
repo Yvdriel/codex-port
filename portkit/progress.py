@@ -135,6 +135,10 @@ def own(s, read=facts, mine=lambda key, name: True):
                     seen["facts"].pop(name, None)
 
 
+def source(s, name):
+    return any(name in task["files"] for task in s.p.tasks) or s.p.shared(name)
+
+
 @contextmanager
 def checking(s, live):
     """A check may write its case's receipts, and captures if it holds the reference lane."""
@@ -148,7 +152,8 @@ def checking(s, live):
             yield
     finally:
         for name, value in contents(s).items():
-            if name in before and before[name] != value:
+            # A probe takes minutes and edits continue meanwhile. No check writes source.
+            if name in before and before[name] != value and not source(s, name):
                 s.generated[name] = value
 
 

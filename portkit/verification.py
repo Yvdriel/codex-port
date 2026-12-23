@@ -118,6 +118,9 @@ On reject cite the path and the edit in summary, and say what a correct repair m
 def validate(project):
     auto = [t for t in project.tasks if "evidence_gate" in t]
     config = project.config["verification"] if auto else project.config.get("verification", {})
+    lanes = config.get("offline_lanes", 1)
+    require(type(lanes) is int and 1 <= lanes <= 8 and (lanes == 1 or config.get("references")),
+            "offline_lanes needs references and a number from one to eight")
     extras = config.get("controls", [])
     refs = config.get("references", [])
     # Building ahead uses the controls even when no case has a proof gate.

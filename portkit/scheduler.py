@@ -114,12 +114,16 @@ class Scheduler:
         self.building = set()
         self.p, self.db, self.worker = project, db, worker
         self.inputs = self.timestamps()
-        self.lanes = {name: asyncio.Lock() for name in ("offline-check.json", "check.json")}
+        cfg = project.config.get("verification", {})
+        lanes = cfg.get("offline_lanes", 1)
+        self.lanes = {"check.json": asyncio.Lock()}
+        self.offline = asyncio.LifoQueue()  # The first lane goes on top.
+        for i in range(lanes, 0, -1):
+            self.offline.put_nowait(f"offline-check-{i}.json" if i > 1 else "offline-check.json")
         # Checks run one per lane, so more admitted batches only delay the next write.
-        references = project.config.get("verification", {}).get("references")
-        self.readers = Gate(4 if references else 2)
+        self.readers = Gate(max(4, lanes + 2) if cfg.get("references") else 2)
         self.recording = asyncio.Lock()
-        parallel = project.config.get("verification", {}).get("parallel_probes", {"lanes": 0})
+        parallel = cfg.get("parallel_probes", {"lanes": 0})
         self.probes = asyncio.LifoQueue()
         for i in range(parallel["lanes"]):
             self.probes.put_nowait(f"probe-{i + 1}.json")
@@ -479,14 +483,28 @@ class Scheduler:
             finally:
                 self.trial_files = ()
 
+    @asynccontextmanager
+    async def lane(self, key):
+        """Wait for a free lane and name its lease."""
+        name = lease_name(self.p, key)
+        if name in self.lanes:
+            async with self.lanes[name]:
+                yield name
+            return
+        name = await self.offline.get()
+        try:
+            yield name
+        finally:
+            self.offline.put_nowait(name)
+
     async def run_check(self, key, folder, **kwargs):
         await self.recorded(key, folder)
-        lane, cfg = lease_name(self.p, key), self.p.config.get("verification", {})
-        async with self.lanes[lane]:
+        cfg = self.p.config.get("verification", {})
+        async with self.lane(key) as lane:
             self.guard()
             with progress.checking(self, lane == "check.json" or key in cfg.get("references", ())):
                 try:
-                    log = await check(self.p, key, folder, changed=self.trial_files, **kwargs)
+                    log = await check(self.p, key, folder, changed=self.trial_files, lane=lane, **kwargs)
                 except EvidenceUnavailable:
                     self.searched.discard(key)  # Someone may have edited the source by hand.
                     raise
@@ -522,10 +540,10 @@ class Scheduler:
         folder = folder / "recorder" / uuid4().hex[:12]
         folder.mkdir(parents=True)
         atomic(folder / "request.json", json.dumps(dict(check=key, **details)).encode())
-        async with self.lanes[lease_name(self.p, name)]:
+        async with self.lane(name) as lane:
             self.guard()
             try:
-                return await check(self.p, name, folder, spec_path=folder / "request.json")
+                return await check(self.p, name, folder, spec_path=folder / "request.json", lane=lane)
             except ValueError as exc:
                 raise EvidenceUnavailable(f"{key} needs evidence. {exc}", [v.gap("environment", exc)]) from exc
 

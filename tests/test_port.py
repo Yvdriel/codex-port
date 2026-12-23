@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from portkit.cli import ENTRY, lock
 from portkit.integration import apply, check, hashes, reconcile
-from portkit.project import Project, event, find_root, meta, snapshot, validate
+from portkit.project import Project, event, find_root, leases, meta, snapshot, validate
 from portkit.scheduler import execute
 from portkit.web import serve
 from portkit.worker import run_worker
@@ -205,6 +205,36 @@ pass = "ONE PASS"
         (self.root / "counter.txt").write_text("1")
         subprocess.run([sys.executable, ENTRY, "start"], cwd=self.root, timeout=15, check=True)
         self.assertEqual(self.state()["phase"], "complete")
+
+    def test_offline_checks_overlap_up_to_the_configured_lanes(self):
+        from portkit.scheduler import Scheduler
+        self.p.config["verification"] = {"references": ["live"], "offline_lanes": 2}
+        code = """import os, time
+from pathlib import Path
+local, lease = Path(".port/local"), os.environ["CODEX_PORT_LEASE"]
+assert (local / lease).exists()
+others = {p.name for p in local.glob("offline-check*.json")}
+(local / ("used-" + os.environ["CODEX_PORT_CHECK"])).write_text(lease)
+end = time.time() + 10
+while len(list(local.glob("used-*"))) < 2:
+    assert time.time() < end, "ran alone"
+    time.sleep(.02)
+assert len(others) < 3, others
+time.sleep(.05)
+print("PASS")
+"""
+        for key in ("a", "b", "c"):
+            self.p.checks[key] = {"argv": [sys.executable, "-c", code], "pass": "PASS"}
+        s = Scheduler(self.p, self.db)
+        folder = self.p.local / "runs/overlap"
+        folder.mkdir(parents=True)
+
+        async def run():
+            await asyncio.gather(*(s.run_check(key, folder) for key in ("a", "b", "c")))
+        asyncio.run(run())
+        used = {(self.p.local / f"used-{key}").read_text() for key in ("a", "b", "c")}
+        self.assertEqual(used, {"offline-check.json", "offline-check-2.json"})
+        self.assertEqual(leases(self.p), ["check.json", "offline-check.json"])
 
     def test_reference_and_offline_overlap_but_writes_wait(self):
         from portkit.scheduler import Scheduler

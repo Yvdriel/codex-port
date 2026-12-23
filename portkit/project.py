@@ -303,8 +303,9 @@ def gaps(project, db):
 
 
 def leases(project):
-    """Every check lane. Probes that may run in parallel have their own."""
-    return ["check.json", "offline-check.json", *sorted(path.name for path in project.local.glob("probe-*.json"))]
+    """Every check lane. Checks and probes that may run in parallel have their own."""
+    return ["check.json", "offline-check.json", *sorted(
+        path.name for pattern in ("offline-check-*.json", "probe-*.json") for path in project.local.glob(pattern))]
 
 
 def snapshot(project, db):
