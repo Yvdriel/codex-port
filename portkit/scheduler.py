@@ -156,6 +156,7 @@ class Scheduler:
         self.unlocks = downstream(project)
         self.borrowed = {}
         self.editing = {}  # Per file, the case that is changing it.
+        self.queued = set()  # Cases waiting for such a file. They hold no worker.
         prefix = v.state_key(project, "")
         saved = db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",)).fetchall()
         for name, value in saved:
@@ -734,9 +735,18 @@ class Scheduler:
     async def claim(self, task):
         """Wait until no other repair holds these files. Checks and plans only read them."""
         key, names = task["id"], {name.casefold() for name in task["files"]}
-        while any(self.editing.get(name, key) != key for name in names):
-            self.guard()
-            await asyncio.sleep(0.2)
+        def holders():
+            return {self.editing[name] for name in names if self.editing.get(name, key) != key}
+
+        if found := holders():
+            self.record(key, "checking", f"Waiting for the repair of {', '.join(sorted(found))} to these files")
+            self.queued.add(key)
+            try:
+                while holders():
+                    self.guard()
+                    await asyncio.sleep(0.2)
+            finally:
+                self.queued.discard(key)
         self.editing.update(dict.fromkeys(names, key))
 
     async def attempt(self, task, row):
@@ -969,8 +979,8 @@ class Scheduler:
         return not self.only or key in self.only
 
     def room(self):
-        """The worker limit counts Codex sessions. Cases queued for a check lane don't hold one."""
-        return (len(self.active) - self.readers.occupied < self.p.pool
+        """The worker limit counts Codex sessions. Cases queued for a check lane or a file don't hold one."""
+        return (len(self.active) - self.readers.occupied - len(self.queued) < self.p.pool
                 and len(self.active) < 4 * self.p.pool)
 
     def summary(self, rows):

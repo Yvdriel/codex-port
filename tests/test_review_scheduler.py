@@ -142,6 +142,8 @@ print("MET")
                 await asyncio.sleep(0.02)
             await asyncio.sleep(0.5)
             self.assertEqual(len(workers), 1)
+            waits = f.db.execute("SELECT note FROM events WHERE note LIKE 'Waiting for the repair of%'").fetchall()
+            self.assertEqual([row[0] for row in waits], [f"Waiting for the repair of {workers[0]} to these files"])
             return FIX
         asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(worker)), 15))
         self.assertEqual((meta(f.db, "phase"), len(workers)), ("complete", 1))
