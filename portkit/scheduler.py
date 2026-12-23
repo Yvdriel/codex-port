@@ -15,6 +15,7 @@ from .worker import run_worker
 
 
 GUARD_SECONDS = 120  # After this, a trial starts no more checks of other cases. Their cases only reopen.
+LOANS = 8  # Lent files per repair.
 REPAIRS, TOTAL_REPAIRS = 2, 12  # Retained repairs per launch, of one check or experiment and of one case.
 REJECTED = 40000  # Characters of undone edits the next attempt may read.
 
@@ -255,8 +256,8 @@ class Scheduler:
         """Extend one repair to shared source or source of another case. Never to a file that judges this case."""
         own = self.p.items[task["id"]]
         paths = list(dict.fromkeys(paths))
-        require(0 < len(paths) <= 4 and all(isinstance(name, str) for name in paths),
-                "Expected one to four handoff paths")
+        require(0 < len(paths) <= LOANS and all(isinstance(name, str) for name in paths),
+                f"Expected one to {LOANS} handoff paths")
         for name in paths:
             reason = self.refusal(own["id"], name)
             require(not reason, f"Cannot lend {name}. {reason}")
@@ -264,7 +265,7 @@ class Scheduler:
         return paths
 
     def extend(self, task, data, wanted):
-        """Lend what a repair still lacks. The limit of four files ends this."""
+        """Lend what a repair still lacks. The limit on lent files ends this."""
         held = data.get("borrow") or []
         if not (new := [name for name in wanted if name not in held]):
             return []

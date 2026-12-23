@@ -154,17 +154,17 @@ class SharedTests(unittest.TestCase):
         case = self.run_with(dict(plan(blocker="No save"), gaps=[dict(OWN, kind="fixture")]))
         self.assertEqual((case["status"], self.calls), ("evidence", ["plan"]))
 
-    def test_a_loan_grows_until_four_files(self):
+    def test_a_loan_grows_until_the_limit(self):
         s, data = Scheduler(self.p, self.db), {}
         task = self.p.items["demo"]
         self.assertEqual(s.extend(task, data, ["src/engine.py"]), ["src/engine.py"])
         self.assertEqual(s.extend(task, data, ["src/engine.py"]), [])
         self.assertEqual(s.extend(task, data, ["src/extra.py", "src/engine.py"]), ["src/extra.py"])
         self.assertEqual(s.scope("demo"), ["count", "src/engine.py", "src/extra.py"])
-        for name in "abc":
+        for name in "abcdefg":
             (self.root / f"src/{name}.py").write_text("0")
-        with self.assertRaisesRegex(ValueError, "one to four"):
-            s.extend(task, data, ["src/a.py", "src/b.py", "src/c.py"])
+        with self.assertRaisesRegex(ValueError, "one to 8"):
+            s.extend(task, data, [f"src/{name}.py" for name in "abcdefg"])
         self.assertEqual(data["borrow"], ["src/engine.py", "src/extra.py"])
 
     def test_shared_edit_keeps_every_verified_case(self):
