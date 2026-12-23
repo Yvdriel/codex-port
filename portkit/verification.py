@@ -230,6 +230,14 @@ def options(p, task):
                   | set(task.get("references", [])))
 
 
+def probe_input(p, name):
+    """A project file, or a file of a saved capture. The prober decides which of those it accepts."""
+    path = p.root / name
+    if path.resolve() == path and path.is_relative_to(p.local / "references"):
+        return path
+    return target(p.root, name)
+
+
 def validate_plan(p, task, plan):
     cfg = p.config["verification"]
     allowed = set(options(p, task))
@@ -247,7 +255,7 @@ def validate_plan(p, task, plan):
                 and set(probe["fields"]) <= fields, "Invalid or unknown probe measurement")
         require(isinstance(probe["script"], str) and probe["script"].strip()
                 and len(probe["script"]) <= 32000, "Expected a probe script")
-        require(target(p.root, probe["input"]).is_file(), f"Missing probe input: {probe['input']}")
+        require(probe_input(p, probe["input"]).is_file(), f"Missing probe input: {probe['input']}")
     for step in plan["steps"]:
         require(isinstance(step["goal"], str) and step["goal"].strip()
                 and isinstance(step["fields"], list) and set(step["fields"]) <= fields

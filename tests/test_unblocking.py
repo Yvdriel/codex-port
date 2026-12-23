@@ -332,6 +332,23 @@ print("CAPTURED")
         (f.p.local / "probe-2.json").write_text('{"check": "probe"}')
         self.assertEqual(leases(f.p)[-1], "probe-2.json")
 
+    def test_a_probe_may_read_a_saved_capture_but_nothing_else_under_local(self):
+        f = self.f
+        folder = f.p.local / "references/load/one"
+        folder.mkdir(parents=True)
+        (folder / "save.zoo").write_bytes(b"fixture")
+        (folder / "link").symlink_to(f.p.local / "state.sqlite")
+
+        def request(name):
+            wanted = probing()
+            wanted["probes"][0]["input"] = name
+            return validate_plan(f.p, f.p.items["demo"], wanted)
+        request(".port/local/references/load/one/save.zoo")
+        for name in (".port/local/state.sqlite", ".port/local/references/load/one/link",
+                     ".port/local/references/../state.sqlite", ".port/profile.toml"):
+            with self.assertRaises(ValueError):
+                request(name)
+
     def test_a_missing_recording_named_by_the_reviewer_goes_to_the_planner(self):
         f = self.f
         def stop(kind):
