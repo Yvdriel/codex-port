@@ -14,7 +14,7 @@ def array(item):
 
 GAP = obj(kind={"type": "string", "enum": list(GAP_KINDS)}, fields=array(TEXT), detail=TEXT)
 PROBE = obj(goal=TEXT, fields=array(TEXT), input=TEXT, script=TEXT)
-PROBES, PROBE_BUDGET = 4, 8  # Per plan and per case. Every probe is a live reference run.
+PROBES, PROBE_BUDGET = 4, 16  # Per plan and per case. Every probe is a live reference run.
 CORRECTIONS = 3  # Rejected experiments a planner may fix before a reviewer has to look.
 TURNS = 12  # Planner and reviewer answers per case until its inputs change or its own repair is kept.
 OBSERVATIONS = 2  # Observations a repair may ask the planner for until the case moves on.
