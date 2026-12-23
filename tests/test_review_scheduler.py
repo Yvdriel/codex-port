@@ -118,6 +118,34 @@ class LoanTests(Base):
             dict(path="src/engine.py", old="VALUE = 0", new="VALUE = 0 + 1")]))
         self.assertEqual(meta(f.db, "phase"), "complete")
 
+    def test_the_longest_wait_for_files_goes_first(self):
+        s, got = Scheduler(self.f.p, self.f.db), []
+        s.editing = {"x": "a"}
+
+        async def claim(key, *names):
+            await s.claim({"id": key, "files": names})
+            got.append(key)
+
+        async def scenario():
+            wide = asyncio.create_task(claim("wide", "x", "y"))
+            await asyncio.sleep(0)
+            late = asyncio.create_task(claim("late", "y"))
+            await claim("other", "z")
+            # A holder may claim its own files again, or both would wait for each other.
+            await claim("a", "x")
+            await asyncio.sleep(0.5)
+            self.assertEqual(got, ["other", "a"])
+            del s.editing["x"]
+            await wide
+            self.assertFalse(late.done())
+            s.editing = {}
+            await late
+
+        with patch.object(s, "record"):
+            asyncio.run(asyncio.wait_for(scenario(), 5))
+        self.assertEqual(got, ["other", "a", "wide", "late"])
+        self.assertEqual(s.queued, {})
+
     def test_cases_check_a_shared_file_together_but_repair_it_in_turn(self):
         f = self.f
         first, second = f.p.tasks

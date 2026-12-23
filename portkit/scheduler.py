@@ -1,6 +1,7 @@
 """Durable dependency queue. Only the scheduler integrates and checks changes."""
 import asyncio
 from collections import Counter
+import itertools
 import json
 import time
 from random import uniform
@@ -157,7 +158,7 @@ class Scheduler:
         self.unlocks = downstream(project)
         self.borrowed = {}
         self.editing = {}  # Per file, the case that is changing it.
-        self.queued = set()  # Cases waiting for such a file. They hold no worker.
+        self.queued = {}  # Per case waiting for such files, their names. Longest wait first. They hold no worker.
         prefix = v.state_key(project, "")
         saved = db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",)).fetchall()
         for name, value in saved:
@@ -734,20 +735,28 @@ class Scheduler:
             raise AlreadyBroken(broken, exc) from exc
 
     async def claim(self, task):
-        """Wait until no other repair holds these files. Checks and plans only read them."""
+        """Wait until no other repair holds these files. Checks and plans only read them.
+
+        The longest wait goes first. Otherwise a case that needs many files never finds them all free.
+        """
         key, names = task["id"], {name.casefold() for name in task["files"]}
+        if all(self.editing.get(name) == key for name in names):
+            return  # The next in line waits for this case.
+
         def holders():
-            return {self.editing[name] for name in names if self.editing.get(name, key) != key}
+            earlier = itertools.takewhile(lambda other: other != key, self.queued)
+            return ({self.editing[name] for name in names if self.editing.get(name, key) != key}
+                    | {other for other in earlier if names & self.queued[other]})
 
         if found := holders():
             self.record(key, "checking", f"Waiting for the repair of {', '.join(sorted(found))} to these files")
-            self.queued.add(key)
+            self.queued[key] = names
             try:
                 while holders():
                     self.guard()
                     await asyncio.sleep(0.2)
             finally:
-                self.queued.discard(key)
+                del self.queued[key]
         self.editing.update(dict.fromkeys(names, key))
 
     async def attempt(self, task, row):
@@ -1114,7 +1123,8 @@ class Scheduler:
                         break
                     key = item["id"]
                     names = {name.casefold() for name in item["files"]}
-                    if key in self.active or names & self.editing.keys():
+                    if key in self.active or names & self.editing.keys() or any(
+                            names & wanted for wanted in self.queued.values()):
                         continue
                     self.editing.update(dict.fromkeys(names, key))
                     self.building.add(key)
