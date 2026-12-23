@@ -141,6 +141,11 @@ def reconcile(project):
         require("pid" in info, f"Interrupted check launch. Reconcile {name} before resume.")
         require(not group_alive(info["pid"]), "An earlier check is still running. Wait for it before resuming.")
         lease.unlink()
+    restore(project)
+
+
+def restore(project):
+    """Undo an unfinished trial. A recording of another case may still hold its own lease."""
     journal = project.local / "integration.json"
     if journal.exists():
         data = json.loads(journal.read_text())

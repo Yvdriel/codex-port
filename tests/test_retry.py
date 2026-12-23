@@ -1,5 +1,7 @@
 """Run scheduler recovery against temporary projects, without model or game processes."""
 import asyncio
+import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -16,8 +18,9 @@ class RecoveryTests(unittest.TestCase):
         case.setUp()
         return case
 
-    def repair(self, interrupted):
+    def repair(self, interrupted, recording=False):
         f = self.fixture(test_port.TestProject)
+        lease = f.p.local / "offline-check.json"
 
         async def edit(*args):
             return dict(outcome="proposed", summary="Invalid increment",
@@ -31,6 +34,9 @@ class RecoveryTests(unittest.TestCase):
         async def run(*args, **kwargs):
             if s.trial_files:
                 self.assertEqual((f.root / "counter.txt").read_text(), "2")
+                if recording:
+                    # Another case records the original meanwhile, in the other lane.
+                    lease.write_text(json.dumps(dict(check="record", pid=os.getpgrp())))
                 if interrupted:
                     raise asyncio.CancelledError
             return await check(*args, **kwargs)
@@ -46,9 +52,13 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((f.root / "counter.txt").read_text(), "0")
         self.assertFalse((f.p.local / "integration.json").exists())
         self.assertTrue(list((f.p.local / "runs").glob("*/result.json")))
+        self.assertEqual(lease.exists(), recording)
 
     def test_failed_ordinary_edit_restores_only_owned_changes(self):
         self.repair(False)
+
+    def test_failed_edit_is_undone_during_a_recording(self):
+        self.repair(False, recording=True)
 
     def test_next_attempt_reads_the_undone_edits(self):
         f = self.fixture(test_port.TestProject)

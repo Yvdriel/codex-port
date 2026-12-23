@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from . import freshness, implementation, progress, verification as v
 from .baseline import migrate
-from .integration import EvidenceUnavailable, apply, atomic, check, hashes, lease_name, reconcile
+from .integration import EvidenceUnavailable, apply, atomic, check, hashes, lease_name, reconcile, restore
 from .project import Project, event, meta, put, require
 from .worker import run_worker
 
@@ -463,7 +463,7 @@ class Scheduler:
                 (self.p.local / "integration.json").unlink()
             except BaseException as exc:
                 with progress.own(self):
-                    reconcile(self.p)
+                    restore(self.p)
                 freshness.forget()
                 self.trial_files = ()
                 if isinstance(exc, Regression):
