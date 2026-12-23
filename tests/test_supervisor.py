@@ -173,6 +173,8 @@ time.sleep(30)
         def exited():
             try:
                 os.killpg(group, 0)
+            except PermissionError:
+                return False  # macOS refuses a group that is just exiting.
             except ProcessLookupError:
                 return True
             return False
