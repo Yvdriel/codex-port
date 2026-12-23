@@ -332,6 +332,27 @@ print("CAPTURED")
         (f.p.local / "probe-2.json").write_text('{"check": "probe"}')
         self.assertEqual(leases(f.p)[-1], "probe-2.json")
 
+    def test_a_missing_recording_named_by_the_reviewer_goes_to_the_planner(self):
+        f = self.f
+        def stop(kind):
+            return dict(verdict="blocked", summary="Backdrops lack a recording", coverage=[],
+                        gaps=[dict(kind=kind, fields=["value"], detail="Record the backdrop sale")])
+        result = f.simulate([dict(plan(), gaps=[], probes=[]), stop("capture"), probing(),
+                             dict(plan(test="better"), gaps=[], probes=[]), stop("capture"),
+                             dict(plan(test="better"), gaps=[], probes=[])])
+        self.assertEqual(f.calls, ["plan", "review", "plan", "plan", "review", "plan"])
+        self.assertIn("Record the backdrop sale", self.requests()[1]["missing"])
+        # A planner that has nothing to add ends it.
+        self.assertEqual(result["tasks"][0]["status"], "evidence")
+        self.assertIn("Record the backdrop sale", result["tasks"][0]["gaps"][0]["detail"])
+
+    def test_a_reviewer_gap_no_probe_can_fill_still_parks(self):
+        f = self.f
+        result = f.simulate([dict(plan(), gaps=[], probes=[]), dict(
+            verdict="blocked", summary="Needs a signature", coverage=[],
+            gaps=[dict(kind="permission", fields=["value"], detail="Owner must sign")])])
+        self.assertEqual((f.calls, result["tasks"][0]["status"]), (["plan", "review"], "evidence"))
+
     def test_a_chosen_check_without_a_result_goes_back_to_the_planner(self):
         f = self.f
         f.p.checks["original"] = {"argv": [sys.executable, "-c", "import sys; print('runs differ'); sys.exit(77)"],

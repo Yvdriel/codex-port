@@ -870,9 +870,14 @@ async def consult(s, task, req, folder):
         data["credit"], rows = add_credit(p, task, data, cited, logs)
         if verdict == "blocked":
             save(p, db, key, data)
-            unblock(s, task, data, stated_gaps(answer, task["comparison"]["fields"]))
-            raise EvidenceUnavailable(note, stated_gaps(answer, task["comparison"]["fields"])
-                                      or [gap("evidence", note)])
+            found = stated_gaps(answer, task["comparison"]["fields"])
+            missing = [item["detail"] for item in found if item["kind"] == "capture"]
+            if (missing and p.config["verification"].get("prober") and data.get("round", 0) < 3
+                    and data.get("probed", 0) < PROBE_BUDGET):
+                # The run can record this itself. Only a planner can ask for it.
+                raise Request("plan", missing=" ".join([note, *missing])[:6000])
+            unblock(s, task, data, found)
+            raise EvidenceUnavailable(note, found or [gap("evidence", note)])
         if verdict == "repair" and req.context["failure"]:
             steps = data["plan"]["steps"]
             data.update(repair=req.context["step"], approved="",
