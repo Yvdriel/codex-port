@@ -196,6 +196,10 @@ Return proposed minimal edits as unique literal old/new substrings, sequentially
 only in the listed files. Use empty old only to create a new file. No edits if already
 correct. Keep existing behavior and acceptance tests. Never weaken a check or fake output.
 Explain the cause and evidence briefly. On repeated failure try a different hypothesis.
+If the case has rejected, the files no longer hold those edits, and its failure is what
+remained with them applied. Compare that with the current failure. If they moved the first
+mismatch later or solved part of it, propose them again together with the next fix.
+Edits that changed nothing need a different hypothesis.
 Fix the first demonstrated discrepancy even if later checks need more evidence.
 Never invent evidence. Return blocked if the current fix lacks evidence, scope or permission.
 If the fix belongs in project source outside the listed files, return blocked and name

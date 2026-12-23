@@ -16,6 +16,7 @@ from .worker import run_worker
 
 GUARD_SECONDS = 120  # After this, a trial starts no more checks of other cases. Their cases only reopen.
 REPAIRS, TOTAL_REPAIRS = 2, 12  # Retained repairs per launch, of one check or experiment and of one case.
+REJECTED = 40000  # Characters of undone edits the next attempt may read.
 
 
 class PrerequisiteChanged(Exception):
@@ -452,7 +453,7 @@ class Scheduler:
                     if unblocked:
                         # The old plan could not measure this source. Only a new one can use the change.
                         data["revisit_gap"] = True
-                    if any([data.pop("turns", 0), data.pop("asked", 0)]) or lent or unblocked:
+                    if any([data.pop(field, 0) for field in ("turns", "asked", "rejected")]) or lent or unblocked:
                         put(self.db, v.state_key(self.p, key), json.dumps(data))
                     self.moves.pop(key, None)
                     self.regressed.clear()
@@ -684,7 +685,7 @@ class Scheduler:
             self.db.execute("UPDATE jobs SET attempt=attempt+1,evidence=? WHERE id=?",
                             (str(folder.relative_to(self.p.local)), key))
             event(self.db, key, "checking", "Checking current behavior")
-        used = 0
+        used, result = 0, None
         details = {}
 
         def report(**data):
@@ -792,6 +793,8 @@ class Scheduler:
                 brief = dict(task, repair_steps=data["actions"], role="lead")
             if data.get("repair"):
                 prior = f"Independent assessment: {data['note']}\n{prior}"
+            if data.get("rejected", {}).get("check") == failed_control:
+                brief = dict(brief, rejected=data["rejected"])
             result = await self.ask(brief, row["failures"], prior, folder, report)
             atomic(folder / "result.json", json.dumps(result).encode())
             if result["outcome"] == "blocked":
@@ -868,6 +871,11 @@ class Scheduler:
             raise
         except Exception as exc:
             self.guard()
+            # The files lose these edits, yet they may be right about the first of several causes.
+            if result and len(json.dumps(result["edits"])) <= REJECTED:
+                data = v.state(self.p, self.db, key)
+                data["rejected"] = dict(check=failed_control, edits=result["edits"], failure=str(exc)[-3000:])
+                v.save(self.p, self.db, key, data)
             self.fail(key, exc)
 
     def chosen(self, key):

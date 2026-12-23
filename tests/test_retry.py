@@ -6,6 +6,7 @@ from unittest.mock import patch
 import test_port
 import test_verification
 from portkit.scheduler import Scheduler, execute
+from portkit.verification import state
 
 
 class RecoveryTests(unittest.TestCase):
@@ -48,6 +49,28 @@ class RecoveryTests(unittest.TestCase):
 
     def test_failed_ordinary_edit_restores_only_owned_changes(self):
         self.repair(False)
+
+    def test_next_attempt_reads_the_undone_edits(self):
+        f = self.fixture(test_port.TestProject)
+        seen = []
+
+        async def edit(p, task, *args):
+            if task.get("assignment"):
+                return dict(verdict="accept", summary="Fine")
+            seen.append(task.get("rejected"))
+            return dict(outcome="proposed", summary="Try", edits=[
+                dict(path="counter.txt", old="0", new="2" if len(seen) == 1 else "1")])
+
+        s = Scheduler(f.p, f.db, edit)
+        s.start("start")
+        for status in ("retry", "verified"):
+            row = f.db.execute("SELECT * FROM jobs WHERE id='a'").fetchone()
+            asyncio.run(s.attempt(f.p.items["a"], row))
+            self.assertEqual(f.state()["tasks"][0]["status"], status)
+        self.assertIsNone(seen[0])
+        self.assertEqual((seen[1]["check"], seen[1]["edits"][0]["new"]), (f.p.items["a"]["checks"][0], "2"))
+        self.assertTrue(seen[1]["failure"])
+        self.assertNotIn("rejected", state(f.p, f.db, "a"))
 
     def test_interrupted_ordinary_edit_restores_only_owned_changes(self):
         self.repair(True)
