@@ -148,6 +148,33 @@ print("MET")
         note = f.db.execute("SELECT count(*) FROM events WHERE note LIKE 'Another repair changed%'").fetchone()[0]
         self.assertEqual(note, 1)
 
+    def ordered(self, *answers):
+        """Case a compares in order and says how far it got. It passes at 3."""
+        f = self.f
+        f.p.tasks[0]["files"], f.p.tasks[1]["files"] = ["counter.txt"], ["a.txt"]
+        f.p.checks["counter"]["argv"] = [sys.executable, "-c", """
+import sys
+from pathlib import Path
+n = int(Path("counter.txt").read_text())
+print("ONE PASS" if n == 3 else f"PORT_PROGRESS {n}")
+sys.exit(n != 3)
+"""]
+        return self.run_with(*answers)
+
+    def step(self, old, new):
+        return dict(FIX, edits=[dict(path="counter.txt", old=old, new=new)])
+
+    def test_a_repair_that_moves_the_first_difference_later_is_kept(self):
+        result = self.ordered(self.step("0", "1"), self.step("1", "2"), self.step("2", "3"))
+        self.assertEqual((meta(self.f.db, "phase"), result["a"]["failures"]), ("complete", 0))
+        self.assertNotIn("rejected", self.briefs[2])
+
+    def test_a_repair_without_progress_is_undone(self):
+        (self.f.root / "counter.txt").write_text("2")
+        self.ordered(self.step("2", "1"), self.step("2", "3"))
+        self.assertEqual(meta(self.f.db, "phase"), "complete")
+        self.assertEqual(self.briefs[1]["rejected"]["edits"][0]["new"], "1")
+
     def test_pattern_match_and_named_input_are_lent_and_a_check_program_is_not(self):
         f = self.f
         s = Scheduler(f.p, f.db)

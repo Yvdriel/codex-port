@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import time
 from uuid import uuid4
 
@@ -184,6 +185,23 @@ class InvalidInput(ValueError):
     """The check rejected the experiment it was handed. The game was never measured."""
 
 
+class Mismatch(ValueError):
+    """A check that ran and failed. Progress says how far it got, when it reports that."""
+
+    def __init__(self, message, progress=None):
+        super().__init__(message)
+        self.progress = progress
+
+
+def declared_progress(lines):
+    """The last PORT_PROGRESS N of a check that compares in order, such as the first differing frame."""
+    found = None
+    for line in lines:
+        if match := re.fullmatch(r"PORT_PROGRESS ([0-9]{1,12})", line):
+            found = int(match[1])
+    return found
+
+
 def declared_gaps(lines):
     """A check may classify its own missing input with PORT_GAP {"kind": ..., "detail": ...}."""
     found = []
@@ -253,6 +271,8 @@ async def check(project, key, folder, *, spec_path=None, changed=(), lane=None):
             raise EvidenceUnavailable(f"{key} needs evidence ({relative}). {tail}", gaps, log)
         if proc.returncode == spec.get("invalid_exit"):
             raise InvalidInput(f"{key} rejected its input. Read {relative}. {tail}")
-        raise ValueError(f"{key} exit={proc.returncode}, expected {spec['pass']!r}. "
-                         f"Read {relative} for the first discrepancy. {tail}")
+        with log.open(errors="replace") as stream:
+            progress = declared_progress(line.rstrip("\n") for line in stream)
+        raise Mismatch(f"{key} exit={proc.returncode}, expected {spec['pass']!r}. "
+                       f"Read {relative} for the first discrepancy. {tail}", progress)
     return log

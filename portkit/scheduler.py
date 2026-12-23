@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from . import freshness, implementation, progress, verification as v
 from .baseline import migrate
-from .integration import EvidenceUnavailable, apply, atomic, check, hashes, lease_name, reconcile, restore
+from .integration import EvidenceUnavailable, Mismatch, apply, atomic, check, hashes, lease_name, reconcile, restore
 from .project import Project, event, meta, put, require
 from .worker import run_worker
 
@@ -26,6 +26,7 @@ class PrerequisiteChanged(Exception):
 class CheckFailure(ValueError):
     def __init__(self, key, exc):
         self.control = key
+        self.progress = getattr(exc, "progress", None)
         super().__init__(str(exc))
 
 
@@ -821,7 +822,7 @@ class Scheduler:
                     continue
                 except CheckFailure as exc:
                     self.guard()
-                    failed_control = exc.control
+                    failed_control, reached = exc.control, exc.progress
                     discrepancy = str(exc)
                     break
                 self.guard()
@@ -915,12 +916,20 @@ class Scheduler:
                             raise
                         deferred = request
                         break
+                    except Mismatch as exc:
+                        if control != failed_control or None in (reached, exc.progress) or exc.progress <= reached:
+                            raise
+                        # The first difference moved later. Keep that and repair the next one.
+                        deferred = v.Request("review", improved=True)
+                        break
             if deferred:
                 if getattr(deferred, "context", {}).get("improved"):
                     # Fewer experiments fail and no new one does. The next review names the next cause.
                     data = v.state(self.p, self.db, key)
                     data["repair"] = 0
                     v.save(self.p, self.db, key, data)
+                    with self.db:
+                        self.db.execute("UPDATE jobs SET failures=0 WHERE id=?", (key,))
                     counts = self.repaired[key]
                     counts[fixes] -= 1
                     counts["improved"] = counts.get("improved", 0) + 1
