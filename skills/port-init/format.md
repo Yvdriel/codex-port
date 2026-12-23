@@ -136,6 +136,18 @@ manifest. Use the unavailable exit when the reference itself is missing.
 Describe the script format in the guide. Configure it only with the owner's
 explicit authorization for unattended reference runs.
 
+An optional `recorder = ["collect", "record"]` in `[verification]` splits
+recording from comparing. Both are dedicated checks and read `CODEX_PORT_SPEC`.
+`collect` gets `{"check": NAME}` and never touches the reference. If that
+comparison misses a recording, it prints `PORT_RECORD ITEM` on its own line.
+It passes either way. `record` gets `{"check": NAME, "item": ITEM}`, holds the
+reference lane and makes only that recording. It uses the unavailable exit when
+no agreeing recording exists. It must store the result outside
+`.port/local/references` and outside every tracked input. The comparison moves
+it there on first use, because a new capture reopens parked cases. With a
+recorder every check in `references` runs outside the reference lane and must
+refuse to observe the reference itself.
+
 An optional top-level `[budget]` table takes `tokens` and `stall_tokens` as
 non-negative integers. `tokens` caps reported tokens per start or resume.
 `stall_tokens` stops model work after that many tokens without progress.

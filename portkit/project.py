@@ -323,6 +323,7 @@ def snapshot(project, db):
             "ready": queue.get("ready", ready), "queue": queue,
             "last_progress": moved.get("at"), "tokens_since_progress": spent - moved.get("tokens", spent),
             "sessions": int(meta(db, "sessions") or 0) if active else 0, "checks": checks,
+            "recording": meta(db, "recording") or "" if active else "",
             "phase": phase, "dashboard": dashboard_url(db), "workers": project.pool,
             "tasks": [dict(t, **{k: v for k, v in rows[t["id"]].items() if k != "id"})
                       for t in project.tasks], "events": events}

@@ -115,6 +115,12 @@ def validate(project):
     require(isinstance(extras, list) and isinstance(refs, list)
             and (set(extras) | set(refs)) <= project.checks.keys()
             and not (set(extras) & set(refs)), "Invalid verification checks")
+    if (recorder := config.get("recorder")) is not None:
+        require(isinstance(recorder, list) and len(recorder) == 2 and len(set(recorder)) == 2 and refs
+                and set(recorder) <= project.checks.keys()
+                and not set(recorder) & {*extras, *refs, config.get("runner"), config.get("prober")}
+                and all(not set(recorder) & set(t["checks"]) for t in project.tasks),
+                "A recorder needs references and two dedicated checks, collect and record")
     if not auto:
         return
     runner = config.get("runner")

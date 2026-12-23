@@ -4,7 +4,7 @@ from collections import Counter
 import json
 import time
 from random import uniform
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from uuid import uuid4
 
 from . import freshness, implementation, progress, verification as v
@@ -117,6 +117,9 @@ class Scheduler:
         # Checks run one per lane, so more admitted batches only delay the next write.
         references = project.config.get("verification", {}).get("references")
         self.readers = Gate(4 if references else 2)
+        self.recording = asyncio.Lock()
+        self.captured = set()  # Per comparison, the items recorded in this launch.
+        self.unrecorded = {}  # The same for a recording that failed just before its comparison runs.
         self.slots = asyncio.Semaphore(project.pool)
         self.active = {}
         self.observed = {}  # Per case, the inputs its current attempt started from.
@@ -455,13 +458,101 @@ class Scheduler:
                 self.trial_files = ()
 
     async def run_check(self, key, folder, **kwargs):
-        lane = lease_name(self.p, key)
+        await self.recorded(key, folder)
+        lane, cfg = lease_name(self.p, key), self.p.config.get("verification", {})
         async with self.lanes[lane]:
             self.guard()
-            with progress.checking(self, lane == "check.json"):
+            with progress.checking(self, lane == "check.json" or key in cfg.get("references", ())):
                 log = await check(self.p, key, folder, changed=self.trial_files, **kwargs)
         self.ran.add(key)
         return log
+
+    async def recorder(self, step, key, folder, **details):
+        """Run one of the two recorder checks. It writes nothing a case tracks, and its failure is no verdict."""
+        name = self.p.config["verification"]["recorder"][step]
+        folder = folder / "recorder" / uuid4().hex[:12]
+        folder.mkdir(parents=True)
+        atomic(folder / "request.json", json.dumps(dict(check=key, **details)).encode())
+        async with self.lanes[lease_name(self.p, name)]:
+            self.guard()
+            try:
+                return await check(self.p, name, folder, spec_path=folder / "request.json")
+            except ValueError as exc:
+                raise EvidenceUnavailable(f"{key} needs evidence. {exc}", [v.gap("environment", exc)]) from exc
+
+    async def recorded(self, key, folder, *, batch=None, idle=None):
+        """Record what a comparison misses, one item at a time. Other cases can use the lane in between.
+
+        Only collecting reads the checkout. With batch=self.readers edits continue during a recording.
+        """
+        cfg, seen = self.p.config.get("verification", {}), set()
+        if not cfg.get("recorder") or key not in cfg["references"]:
+            return
+        while True:
+            if idle:
+                await idle()
+            async with batch or nullcontext():
+                log = await self.recorder(0, key, folder)
+            with log.open(errors="replace") as stream:
+                item = next((line[12:].strip() for line in stream if line.startswith("PORT_RECORD ")), None)
+            if item is None:
+                return
+            if not batch and (failed := self.unrecorded.pop((key, item), None)):
+                raise failed  # It failed moments ago, before this batch.
+            if item in seen:
+                raise EvidenceUnavailable(f"{key} still misses {item} after recording it",
+                                          [v.gap("runner", f"{key} still misses {item} after recording it")])
+            seen.add(item)
+            if idle:
+                await idle()
+            async with self.recording:
+                if (key, item) in self.captured:
+                    continue  # Another case recorded it while this one waited.
+                with self.db:
+                    put(self.db, "recording", key)
+                try:
+                    await self.recorder(1, key, folder, item=item)
+                    self.captured.add((key, item))
+                except EvidenceUnavailable as exc:
+                    if batch and not idle:
+                        self.unrecorded[key, item] = exc
+                    raise
+                finally:
+                    with self.db:
+                        put(self.db, "recording", "")
+
+    async def record_first(self, task, folder):
+        """Record for a case before it joins a check batch, because edits wait for every batch."""
+        steps = v.state(self.p, self.db, task["id"]).get("plan", {}).get("steps", ())
+        for key in dict.fromkeys([*task["checks"], *(name for step in steps for name in step["checks"])]):
+            try:
+                await self.recorded(key, folder, batch=self.readers)
+            except EvidenceUnavailable:
+                pass  # The comparison itself reports it, in its own place.
+
+    async def record_ahead(self):
+        """Use an idle reference lane for later cases. This never parks a case or keeps a run alive."""
+        cfg = self.p.config.get("verification", {})
+        if not cfg.get("recorder"):
+            return
+
+        async def idle():
+            while self.recording.locked() or self.lanes["check.json"].locked():
+                await asyncio.sleep(0.5)
+
+        users = {}
+        for key, task in self.p.items.items():
+            for name in dict.fromkeys([*task["checks"], *task.get("references", ())]):
+                if name in cfg["references"] and self.chosen(key):
+                    users.setdefault(name, []).append(key)
+        folder = self.p.local / "runs" / uuid4().hex
+        for name in sorted(users, key=lambda name: -max(self.unlocks[key] for key in users[name])):
+            if progress.verified(self).issuperset(users[name]):
+                continue
+            try:
+                await self.recorded(name, folder, batch=self.readers, idle=idle)
+            except Exception:
+                continue  # Its log is in the run folder. A case that needs it tries again.
 
     async def control(self, key, folder):
         try:
@@ -630,6 +721,7 @@ class Scheduler:
             number = 0
             while True:
                 try:
+                    await self.record_first(task, folder / f"record-{number}")
                     async with self.readers:
                         self.guard()
                         if not number:
@@ -854,6 +946,7 @@ class Scheduler:
         return True
 
     async def loop(self):
+        recording = asyncio.create_task(self.record_ahead())
         try:
             while True:
                 self.guard()
@@ -953,9 +1046,10 @@ class Scheduler:
                     return
         finally:
             self.closing = True
-            for task in self.active.values():
+            tasks = [recording, *self.active.values()]
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(*self.active.values(), return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def downstream(project):

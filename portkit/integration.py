@@ -110,7 +110,10 @@ def lease_name(project, key):
     cfg = project.config.get("verification", {})
     references = cfg.get("references", [])
     # A prober observes the reference too. It shares that serialized lane.
-    live = key in references or key == cfg.get("prober")
+    live = {cfg.get("prober")}
+    # With a recorder the comparisons only replay. Recording holds the lane, one item at a time.
+    live.update(cfg["recorder"][1:] if cfg.get("recorder") else references)
+    live = key in live
     return "offline-check.json" if references and not live else "check.json"
 
 
