@@ -154,6 +154,7 @@ class Scheduler:
         self.gates = {t["evidence_gate"]: t for t in project.tasks if "evidence_gate" in t}
         self.unlocks = downstream(project)
         self.borrowed = {}
+        self.editing = {}  # Per file, the case that is changing it.
         prefix = v.state_key(project, "")
         saved = db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",)).fetchall()
         for name, value in saved:
@@ -729,6 +730,14 @@ class Scheduler:
                     broken.cases, f"Its check fails without any new edit. {exc}"))
             raise AlreadyBroken(broken, exc) from exc
 
+    async def claim(self, task):
+        """Wait until no other repair holds these files. Checks and plans only read them."""
+        key, names = task["id"], {name.casefold() for name in task["files"]}
+        while any(self.editing.get(name, key) != key for name in names):
+            self.guard()
+            await asyncio.sleep(0.2)
+        self.editing.update(dict.fromkeys(names, key))
+
     async def attempt(self, task, row):
         key = task["id"]
         if lent := [name for name in self.scope(key) if name not in task["files"]]:
@@ -797,6 +806,7 @@ class Scheduler:
                         if not number:
                             progress.observe(self, key)
                         self.judge(key)
+                        checked = hashes(self.p, task["files"])
                         await self.verify(task, folder / ("precheck" if not number else f"recheck-{number}"))
                 except v.Request as request:
                     number += 1
@@ -840,7 +850,11 @@ class Scheduler:
                           f"then write a new .port/local/recheck/{key}. {discrepancy}",
                           permanent=True, kind="conflict")
                 return
+            await self.claim(task)
             before = hashes(self.p, task["files"])
+            if before != checked:
+                self.record(key, "pending", "Another repair changed these files. Recheck first.")
+                return
             self.record(key, "working", discrepancy)
             prior = row["note"] + "\n" + discrepancy[-1800:]
             brief = task
@@ -1048,6 +1062,7 @@ class Scheduler:
                         del self.active[key]
                         self.preparing.discard(key)
                         self.building.discard(key)
+                        self.editing = {name: k for name, k in self.editing.items() if k != key}
                         future.result()
                 if time.monotonic() >= self.scan and not self.readers.writers:
                     # New evidence must not wait for an unrelated queue to drain.
@@ -1068,7 +1083,6 @@ class Scheduler:
                     await asyncio.wait(self.active.values(), timeout=0.5,
                                        return_when=asyncio.FIRST_COMPLETED)
                     continue
-                claimed = {f.casefold() for k in self.active for f in self.scope(k)}
                 # Reserve room for evidence and regular repairs while independent
                 # builders use disjoint scopes. Never relax readiness for acceptance.
                 candidates = [t for t in implementation.candidates(self, rows, done) if self.chosen(t["id"])]
@@ -1080,9 +1094,9 @@ class Scheduler:
                         break
                     key = item["id"]
                     names = {name.casefold() for name in item["files"]}
-                    if key in self.active or claimed & names:
+                    if key in self.active or names & self.editing.keys():
                         continue
-                    claimed.update(names)
+                    self.editing.update(dict.fromkeys(names, key))
                     self.building.add(key)
                     self.active[key] = asyncio.create_task(implementation.build(self, item))
                 # Drain ordinary work first. Replan stalled cases before declaring the queue blocked.
@@ -1099,11 +1113,9 @@ class Scheduler:
                     if time.time() < row["retry"]:
                         waiting = True
                         continue
-                    names = {f.casefold() for f in self.scope(key)}
-                    if claimed & names or not self.room():
+                    if not self.room():
                         ready += 1
                         continue
-                    claimed.update(names)
                     self.active[key] = asyncio.create_task(self.attempt(item, row))
                 queue = dict(ready=ready, early=len(early), active=len(self.active),
                              checking=self.readers.occupied)

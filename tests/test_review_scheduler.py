@@ -118,6 +118,36 @@ class LoanTests(Base):
             dict(path="src/engine.py", old="VALUE = 0", new="VALUE = 0 + 1")]))
         self.assertEqual(meta(f.db, "phase"), "complete")
 
+    def test_cases_check_a_shared_file_together_but_repair_it_in_turn(self):
+        f = self.f
+        first, second = f.p.tasks
+        first["files"], second["files"], second["needs"] = ["counter.txt"], ["counter.txt"], []
+        (f.root / "meet.py").write_text("""
+import os, sys, time
+from pathlib import Path
+Path("seen-" + os.environ["CODEX_PORT_CHECK"]).touch()
+if Path("counter.txt").read_text() == "0":
+    sys.exit("zero")
+print("MET")
+""")
+        for task, name in ((first, "one"), (second, "two")):
+            f.p.checks[name] = {"argv": [sys.executable, "meet.py"], "pass": "MET"}
+            task["checks"] = [name]
+        workers = []
+
+        async def worker(p, task, *args):
+            workers.append(task["id"])
+            # The other case checks while this repair holds the file. Its own repair has to wait.
+            while not all((f.root / f"seen-{name}").exists() for name in ("one", "two")):
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.5)
+            self.assertEqual(len(workers), 1)
+            return FIX
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(worker)), 15))
+        self.assertEqual((meta(f.db, "phase"), len(workers)), ("complete", 1))
+        note = f.db.execute("SELECT count(*) FROM events WHERE note LIKE 'Another repair changed%'").fetchone()[0]
+        self.assertEqual(note, 1)
+
     def test_pattern_match_and_named_input_are_lent_and_a_check_program_is_not(self):
         f = self.f
         s = Scheduler(f.p, f.db)
