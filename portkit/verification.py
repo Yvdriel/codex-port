@@ -594,7 +594,9 @@ async def evaluate(s, task, folder, missing):
                 result = await s.run_check(cfg["runner"], case, spec_path=case / "experiment.json")
         except ValueError as exc:
             # Outside a trial no edit is at fault. The planner replaces the rejected experiment.
-            if data.get("repair") == i and (s.trial_files or not isinstance(exc, InvalidInput)):
+            # A trial still runs the rest when more of them failed before it. Those may pass now.
+            partial = s.trial_files and len(data.get("failing", ())) > 1 and not isinstance(exc, InvalidInput)
+            if data.get("repair") == i and not partial and (s.trial_files or not isinstance(exc, InvalidInput)):
                 raise
             # A broken experiment must not hide the results of independent later steps.
             (invalid if isinstance(exc, InvalidInput) else failures).append(dict(step=i, error=str(exc)))
@@ -625,10 +627,12 @@ async def evaluate(s, task, folder, missing):
         raise Request("plan", missing=f"The runner rejected these experiments. {detail}"[:6000],
                       invalid=invalid, failure=failures[0]["error"] if failures else "",
                       experiments=receipts, logs=logs)
+    left = {step_id(plan["steps"][item["step"] - 1]) for item in failures}
+    improved = bool(s.trial_files and not invalid and left < set(data.get("failing", ())))
     failures += invalid  # A repair targets the first entry. Prefer a measured failure.
     if failures:
         raise Request("review", failure=failures[0]["error"], step=failures[0]["step"],
-                      failures=failures, logs=logs, experiments=receipts,
+                      failures=failures, logs=logs, experiments=receipts, improved=improved,
                       measurement_logs=measurements, credited=sorted(credit))
     needed(s, data)
     gaps = [f for f in task["comparison"]["fields"] if f not in covered]
@@ -854,7 +858,9 @@ async def consult(s, task, req, folder):
             raise EvidenceUnavailable(note, stated_gaps(answer, task["comparison"]["fields"])
                                       or [gap("evidence", note)])
         if verdict == "repair" and req.context["failure"]:
-            data.update(repair=req.context["step"], approved="")
+            steps = data["plan"]["steps"]
+            data.update(repair=req.context["step"], approved="",
+                        failing=[step_id(steps[item["step"] - 1]) for item in req.context.get("failures", ())])
         elif verdict == "accept" and not req.context["failure"]:
             named = {row.get("field") for row in cited if isinstance(row, dict)}
             answer["coverage"] = cited + [row for row in rows if row["field"] not in named]

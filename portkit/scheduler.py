@@ -838,7 +838,7 @@ class Scheduler:
                         await self.control(control, checks)
                     except (EvidenceUnavailable, v.Request) as request:
                         if (control == failed_control and isinstance(request, v.Request)
-                                and request.context.get("failure")):
+                                and request.context.get("failure") and not request.context.get("improved")):
                             raise ValueError(request.context["failure"]) from request
                         unavailable = (isinstance(request, EvidenceUnavailable)
                                        and not isinstance(request, v.PartialEvidence))
@@ -847,6 +847,14 @@ class Scheduler:
                         deferred = request
                         break
             if deferred:
+                if getattr(deferred, "context", {}).get("improved"):
+                    # Fewer experiments fail and no new one does. The next review names the next cause.
+                    data = v.state(self.p, self.db, key)
+                    data["repair"] = 0
+                    v.save(self.p, self.db, key, data)
+                    counts = self.repaired[key]
+                    counts[fixes] -= 1
+                    counts["improved"] = counts.get("improved", 0) + 1
                 raise deferred
             self.record(key, "verified", result["summary"])
         except PrerequisiteChanged:

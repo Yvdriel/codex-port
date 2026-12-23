@@ -119,6 +119,32 @@ class SharedTests(unittest.TestCase):
                 self.doCleanups()
                 self.setUp()
 
+    def several(self):
+        """Three experiments that look for a 1, a 2 and a 0 in the file. The first two fail."""
+        runner = self.root / "run.py"
+        text = runner.read_text()
+        old = """if Path("count").read_text()=='1' and not (Path("late").exists() and len(path.read_text())>=3):"""
+        self.assertIn(old, text)
+        runner.write_text(text.replace(old, "if spec['test'][0] in Path('count').read_text():")
+                          .replace(" and spec['test'] in ['one','better']", ""))
+        (self.root / "count").write_text("0")
+        steps = [dict(plan(test=test)["steps"][0], goal=test) for test in ("1", "2", "0")]
+        return dict(plan(), steps=steps, gaps=[])
+
+    def test_an_edit_that_fixes_one_of_two_failures_is_kept(self):
+        first, repair = self.several(), dict(verdict="repair", summary="Wrong", coverage=[], gaps=[])
+        case = self.run_with(first, repair, fix(("count", "0", "01")), repair, fix(("count", "01", "012")), verdict())
+        self.assertEqual((case["status"], (self.root / "count").read_text()), ("verified", "012"))
+        self.assertEqual(self.calls, ["plan", "review", "implementation", "review", "implementation", "review"])
+
+    def test_an_edit_that_breaks_another_experiment_is_undone(self):
+        first, repair = self.several(), dict(verdict="repair", summary="Wrong", coverage=[], gaps=[])
+        with self.db:
+            self.db.execute("UPDATE jobs SET failures=2 WHERE id='demo'")
+        case = self.run_with(first, repair, fix(("count", "0", "1")), triage(actions=()))
+        self.assertEqual((case["status"], (self.root / "count").read_text()), ("evidence", "0"))
+        self.assertEqual(state(self.p, self.db, "demo")["rejected"]["edits"][0]["new"], "1")
+
     def test_refused_source_parks_with_the_reason(self):
         case = self.run_with(dict(plan(blocker="Needs the driver"), gaps=[OWN]), triage("src/driver.py"))
         self.assertEqual((case["status"], case["gaps"][0]["kind"]), ("evidence", "ownership"))
