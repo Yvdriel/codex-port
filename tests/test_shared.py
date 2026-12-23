@@ -107,6 +107,18 @@ class SharedTests(unittest.TestCase):
                              dict(plan(blocker="Hidden"), gaps=[OWN]))
         self.assertEqual((case["status"], case["gaps"][0]["kind"]), ("evidence", "ownership"))
 
+    def test_a_runner_gap_in_named_source_is_repaired_too(self):
+        for name, answers in (("src/engine.py:3 drops it", [triage("src/engine.py"), fix(("src/engine.py", "0", "1")),
+                                                            dict(verdict="accept", summary="Fine"),
+                                                            dict(plan(test="better"), gaps=[]), verdict()]),
+                              ("the runner cannot click", [])):
+            with self.subTest(name):
+                gap = dict(kind="runner", fields=["value"], detail=name)
+                case = self.run_with(dict(plan(blocker="Hidden"), gaps=[gap]), *answers)
+                self.assertEqual(case["status"], "verified" if answers else "evidence")
+                self.doCleanups()
+                self.setUp()
+
     def test_refused_source_parks_with_the_reason(self):
         case = self.run_with(dict(plan(blocker="Needs the driver"), gaps=[OWN]), triage("src/driver.py"))
         self.assertEqual((case["status"], case["gaps"][0]["kind"]), ("evidence", "ownership"))

@@ -27,8 +27,9 @@ REVIEW = obj(verdict={"type": "string", "enum": ["accept", "repair", "revise", "
 TRIAGE = obj(summary=TEXT, actions=array(TEXT), handoff=array(TEXT), evidence=TEXT)
 DIFF = obj(verdict={"type": "string", "enum": ["accept", "reject"]}, summary=TEXT)
 KINDS = """capture for a missing original observation or recording, fixture for a missing
-local input, permission for an authorization only the owner can give, ownership for a fix
-outside the editable files, with each source path and what it must provide, runner for a measurement the experiment runner cannot take,
+local input, permission for an authorization only the owner can give, ownership for project
+source that must change first, with each source path and what it must provide, runner for a
+measurement the experiment runner itself cannot take whatever the source exposes,
 conflict for observations or requirements that contradict each other, environment for a
 broken local tool"""
 ROLES = {
@@ -275,10 +276,18 @@ def observation_request(s, task, data, wanted):
     return Request("plan", missing=f"A repair needs an observation of the original. {wanted}")
 
 
+def in_source(p, task, item):
+    """Planners also file source that exposes too little as a runner gap. The files they name tell."""
+    if item["kind"] != "runner":
+        return item["kind"] == "ownership"
+    names = re.findall(r"[\w./-]+\.\w+", item["detail"])
+    return any(name in task["files"] or p.shared(name) for name in names)
+
+
 def unblock(s, task, data, gaps):
     """Give a missing implementation one diagnosed repair instead of parking the case on ownership."""
     key = task["id"]
-    details = " ".join(item["detail"] for item in gaps if item["kind"] == "ownership")
+    details = " ".join(item["detail"] for item in gaps if in_source(s.p, task, item))
     if not details or key in s.preparing or data.get("unblocked", 0) >= UNBLOCKS:
         return
     for field in ("borrow", "located", "actions"):
