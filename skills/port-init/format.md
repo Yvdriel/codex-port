@@ -155,6 +155,13 @@ case whose comparison kind is native. Changing them changes the plan version.
 Higher effort takes longer. Top-level `timeout` ends one model turn, after 600
 seconds by default. Use about 1800 with `high`.
 
+An optional top-level `shared` list names source that no case owns and that a
+repair may borrow, such as `shared = ["src/**/*.rs", "!src/driver.rs"]`. A
+leading `!` excludes. Exclude every file that judges a case, such as a script
+driver, a test helper compiled into the game or a reporter. Files in a task's
+`files`, check programs and the guide are never shared. Changing this list
+changes the plan version. Pause and run init first.
+
 An optional top-level `[budget]` table takes `tokens` and `stall_tokens` as
 non-negative integers. `tokens` caps reported tokens per start or resume.
 `stall_tokens` stops model work after that many tokens without progress.

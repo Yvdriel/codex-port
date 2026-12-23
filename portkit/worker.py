@@ -42,7 +42,7 @@ def obj(**fields):
 TEXT = {"type": "string"}
 RESULT = obj(outcome={"type": "string", "enum": ["proposed", "blocked"]},
              summary=TEXT, edits={"type": "array", "items": obj(path=TEXT, old=TEXT, new=TEXT)},
-             handoff={"type": "array", "items": TEXT})
+             handoff={"type": "array", "items": TEXT}, evidence=TEXT)
 DEFAULTS = {"focus": "gpt-6-luna", "build": "gpt-6.2-sol", "lead": "gpt-6.3-astra"}
 JOBS = ("plan", "review", "triage", "diff", "native")  # More specific than a role. Native is a repair.
 
@@ -200,7 +200,10 @@ Fix the first demonstrated discrepancy even if later checks need more evidence.
 Never invent evidence. Return blocked if the current fix lacks evidence, scope or permission.
 If the fix belongs in project source outside the listed files, return blocked and name
 those paths in handoff. The integrator can lend them for this repair. Never name a check,
-test or evidence file. Leave handoff empty otherwise. Files in borrowed are lent by
+test or evidence file. Leave handoff empty otherwise. If no supported edit is possible
+without an observation of the original that no saved file holds, return blocked and
+describe it in evidence: the input, the moment, and the exact values and addresses.
+An evidence planner can then request it. Leave evidence empty otherwise. Files in borrowed are lent by
 another case. Change them minimally and keep that case's behavior.
 """ + json.dumps(brief)
                 if task.get("build_ahead"):

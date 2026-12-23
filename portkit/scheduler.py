@@ -239,7 +239,7 @@ class Scheduler:
         return files + [name for name in self.borrowed.get(key, ()) if name not in files]
 
     def lend(self, task, paths):
-        """Extend one repair to source another case owns. Never to a file that judges this case."""
+        """Extend one repair to shared source or source of another case. Never to a file that judges this case."""
         own = self.p.items[task["id"]]
         paths = list(dict.fromkeys(paths))
         require(0 < len(paths) <= 4 and all(isinstance(name, str) for name in paths),
@@ -250,13 +250,21 @@ class Scheduler:
         self.borrowed[own["id"]] = paths
         return paths
 
+    def extend(self, task, data, wanted):
+        """Lend what a repair still lacks. The limit of four files ends this."""
+        held = data.get("borrow") or []
+        if not (new := [name for name in wanted if name not in held]):
+            return []
+        data["borrow"] = self.lend(task, [*held, *new])
+        return new
+
     def refusal(self, key, name):
-        """Why a path cannot be lent. A source another case owns is lendable, whatever names it as input."""
+        """Why a path cannot be lent. Source another case owns is lendable, whatever names it as input."""
         own = self.p.items[key]
         if name in own["files"]:
             return "The case already owns it"
-        if not any(name in item["files"] for item in self.p.tasks):
-            return "No case owns it as editable source"
+        if not any(name in item["files"] for item in self.p.tasks) and not self.p.shared(name):
+            return "No case owns it as editable source and the profile does not share it"
         controls = list(own["checks"])
         if own.get("evidence_gate"):
             cfg = self.p.config["verification"]
@@ -275,7 +283,7 @@ class Scheduler:
         if kept:
             data["borrow"] = list(kept)
         else:
-            for field in ("borrow", "located", "actions"):
+            for field in ("borrow", "located", "actions", "unblock"):
                 data.pop(field, None)
         put(self.db, v.state_key(self.p, key), json.dumps(data))
 
@@ -430,7 +438,9 @@ class Scheduler:
                 if not early:
                     self.judge(key, lent)
                 yield after
-                await self.guard_verified(after, lent, folder / "checks" / "owners")
+                # Nothing measures a change that only makes a measurement possible. Shared source names no case.
+                wide = fixes == task.get("evidence_gate") or any(map(self.p.shared, after))
+                await self.guard_verified(after, lent, folder / "checks" / "owners", wide)
                 self.guard()
                 require(hashes(self.p, after) == after, "Concurrent implementation change")
                 with self.db:
@@ -438,7 +448,11 @@ class Scheduler:
                     data = v.state(self.p, self.db, key)
                     if lent:
                         data["lent"] = sorted(lent.union(data.get("lent", ())))
-                    if data.pop("turns", 0) or lent:
+                    unblocked = fixes == task.get("evidence_gate") and data.pop("unblock", None)
+                    if unblocked:
+                        # The old plan could not measure this source. Only a new one can use the change.
+                        data["revisit_gap"] = True
+                    if any([data.pop("turns", 0), data.pop("asked", 0)]) or lent or unblocked:
                         put(self.db, v.state_key(self.p, key), json.dumps(data))
                     self.moves.pop(key, None)
                     self.regressed.clear()
@@ -612,15 +626,15 @@ class Scheduler:
             return
         self.record(key, "pending", "Prepared. Awaiting verified prerequisites.")
 
-    async def guard_verified(self, after, lent, folder):
-        """An edit has to keep the checks of the verified cases that rest on its files."""
+    async def guard_verified(self, after, lent, folder, wide=False):
+        """An edit has to keep the checks of the verified cases that rest on its files. Wide tries every case."""
         cfg = self.p.config.get("verification", {})
         never = {*self.gates, cfg.get("runner"), cfg.get("prober")}
         references = set(cfg.get("references", ()))
         queue, cases = set(), {}
         for key in progress.verified(self):
             stamp = json.loads(meta(self.db, f"fresh:{key}") or "{}")
-            if not stamp or not freshness.touched(self.p, stamp, after):
+            if not stamp or not (wide or freshness.touched(self.p, stamp, after)):
                 continue
             item = self.p.items[key]
             owner = bool(lent.intersection(item["files"]))
@@ -731,6 +745,11 @@ class Scheduler:
                 except v.Request as request:
                     number += 1
                     await self.investigate(task, folder, request)
+                    if set(self.scope(key)) != set(task["files"]):
+                        # The queue claims other files before the repair starts.
+                        self.record(key, "pending", f"Repair needs {', '.join(self.borrowed.get(key, ()))}. "
+                                    "Lent for one repair.")
+                        return
                     # The model is done. Show the case as queued for checks, not as planning.
                     self.record(key, "checking", "Waiting for a check lane")
                     continue
@@ -778,22 +797,25 @@ class Scheduler:
             if result["outcome"] == "blocked":
                 wanted = result.get("handoff") or []
                 note = result["summary"]
-                if wanted and not data.get("borrow"):
-                    # The fault lies in another case's source. Lend it once instead of stalling.
-                    try:
-                        data["borrow"] = self.lend(task, wanted)
-                    except ValueError as exc:
-                        note = f"{note} {exc}"
-                    else:
-                        v.save(self.p, self.db, key, data)
-                        self.record(key, "pending", f"Repair needs {', '.join(data['borrow'])}. "
-                                    f"Lent for one repair. {note}")
-                        return
+                # The fault lies in source outside this case. Lend it instead of stalling.
+                try:
+                    new = self.extend(task, data, wanted)
+                except ValueError as exc:
+                    note, new = f"{note} {exc}", []
+                if new:
+                    v.save(self.p, self.db, key, data)
+                    self.record(key, "pending", f"Repair needs {', '.join(new)}. Lent for one repair. {note}")
+                    return
+                missing = (result.get("evidence") or "").strip()
+                if request := v.observation_request(self, task, data, missing):
+                    await self.investigate(task, folder, request)
+                    self.record(key, "pending", f"Evidence plan revised for the repair. {missing}")
+                    return
                 if self.p.config.get("verification") and not data.get("actions"):
-                    self.record(key, "replan", note)
+                    self.record(key, "replan", f"{note} {missing}".strip())
                 else:
-                    self.fail(key, note, permanent=True,
-                              kind="ownership" if wanted else "repair")
+                    self.fail(key, f"{note} {missing}".strip(), permanent=True,
+                              kind="ownership" if wanted else "capture" if missing else "repair")
                 return
             if not self.ready(task):
                 self.record(key, "pending", "Prerequisite changed during repair")

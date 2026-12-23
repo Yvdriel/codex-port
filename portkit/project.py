@@ -152,6 +152,27 @@ class Project:
             for name in item["files"]:
                 require(str(self.root / name).casefold() not in programs,
                         f"Check program must remain outside editable scope: {name}")
+        shared = self.config.get("shared", [])
+        require(isinstance(shared, list) and all(isinstance(name, str) and name.strip("!") for name in shared),
+                "Expected shared source patterns")
+        for name in shared:
+            validate_inputs({"inputs": [name.removeprefix("!")]}, self.root)
+        guide = self.config.get("verification", {}).get("guide")
+        self.locked = programs | {str(self.root / name).casefold() for name in (guide,) if name}
+
+    def shared(self, name):
+        """Source no case owns that a repair may still borrow. Checks and the guide never qualify."""
+        from .freshness import expand
+
+        names = self.config.get("shared", [])
+        try:
+            if str(target(self.root, name)).casefold() in self.locked:
+                return False
+        except ValueError:
+            return False
+        return (name in expand(self.root, [n for n in names if not n.startswith("!")])
+                and name not in expand(self.root, [n[1:] for n in names if n.startswith("!")])
+                and not any(name in item["files"] for item in self.tasks))
 
     def initialize(self, *, locked=False):
         from .baseline import migrate
@@ -246,7 +267,7 @@ NEXT = {
                "With verification.prober set, a planner can request it as a probe.",
     "fixture": "Add the named input or fixture to the checkout or .port/local, then resume.",
     "permission": "Grant or refuse the named permission in the profile or project instructions.",
-    "ownership": "Add the named source to this case's files or move the repair to its owner.",
+    "ownership": "Add the named source to this case's files or to shared in profile.toml, or move the repair to its owner.",
     "runner": "Extend the experiment runner for this measurement or supply the comparison by hand.",
     "conflict": "Decide which observation or requirement is correct and record the decision.",
     "environment": "Repair the local tool or installation the check reported.",

@@ -17,16 +17,18 @@ PROBE = obj(goal=TEXT, fields=array(TEXT), input=TEXT, script=TEXT)
 PROBES, PROBE_BUDGET = 4, 8  # Per plan and per case. Every probe is a live reference run.
 CORRECTIONS = 3  # Rejected experiments a planner may fix before a reviewer has to look.
 TURNS = 12  # Planner and reviewer answers per case until its inputs change or its own repair is kept.
+OBSERVATIONS = 2  # Observations a repair may ask the planner for until the case moves on.
+UNBLOCKS = 2  # Repairs per case that only make a missing measurement possible.
 PLAN = obj(summary=TEXT, blocker=TEXT, gaps=array(GAP), probes=array(PROBE), steps=dict(array(obj(goal=TEXT,
            fields=array(TEXT), checks=array(TEXT), test=TEXT)), maxItems=12))
 REVIEW = obj(verdict={"type": "string", "enum": ["accept", "repair", "revise", "blocked"]},
              summary=TEXT, gaps=array(GAP), coverage=array(obj(field=TEXT, step={"type": "integer"},
              check=TEXT, measurement=TEXT, evidence=TEXT)))
-TRIAGE = obj(summary=TEXT, actions=array(TEXT), handoff=array(TEXT))
+TRIAGE = obj(summary=TEXT, actions=array(TEXT), handoff=array(TEXT), evidence=TEXT)
 DIFF = obj(verdict={"type": "string", "enum": ["accept", "reject"]}, summary=TEXT)
 KINDS = """capture for a missing original observation or recording, fixture for a missing
 local input, permission for an authorization only the owner can give, ownership for a fix
-outside the editable files, runner for a measurement the experiment runner cannot take,
+outside the editable files, with each source path and what it must provide, runner for a measurement the experiment runner cannot take,
 conflict for observations or requirements that contradict each other, environment for a
 broken local tool"""
 ROLES = {
@@ -52,6 +54,8 @@ probes per plan and no more than probes_left in total. Each one is a live refere
 so request only what the acceptance fields need. A plan may consist of probes alone.
 Leave probes empty without a prober. probe_failures lists earlier probes that returned
 nothing, with the reason. Correct the cause instead of repeating them.
+If missing says that a repair needs an observation, request it as a probe when no saved pair
+holds it. Keep the steps from plan_file. Once the pair is saved, add a step that compares it.
 You cannot build or run a test, so the integrator reports the ones its runner rejected in
 invalid, with the log to read. Correct exactly those tests against the real public API
 and keep every other step from plan_file unchanged.
@@ -87,8 +91,12 @@ Kinds: """ + KINDS + """. Leave gaps empty otherwise."""),
 Read the saved failure and previous attempts. Split the repair into ordered, concrete actions.
 If the fault lies in project source outside the editable files, name those paths in handoff.
 A case with no editable files stays blocked unless handoff names the source at fault.
-The integrator can lend files another case owns for this one repair. Never name a check,
-test or evidence file. Leave handoff empty otherwise. Preserve every check and all evidence.
+The integrator can lend them for this one repair. Never name a check,
+test or evidence file. Leave handoff empty otherwise.
+If the cause cannot be settled without an observation of the original that no saved file
+holds, describe it in evidence: the input, the moment, and the exact values and addresses.
+An evidence planner can then request it. Never put that request in actions, because a
+worker cannot run anything. Leave evidence empty otherwise. Preserve every check and all evidence.
 Return no actions and a precise blocker for missing authority, essential external inputs
 or an impossible scope."""),
     "diff": (DIFF, """Judge the proposed edits before they are tried. They are literal old/new
@@ -253,6 +261,43 @@ class PartialEvidence(EvidenceUnavailable):
 class Request(Exception):
     def __init__(self, mode, **context):
         self.mode, self.context = mode, context
+
+
+def observation_request(s, task, data, wanted):
+    """Let the planner obtain what a repair misses. Only a planner can ask for a probe."""
+    if (not wanted or not task.get("evidence_gate") or not data.get("plan") or data.get("unblock")
+            or not s.p.config["verification"].get("prober") or data.get("asked", 0) >= OBSERVATIONS):
+        return None
+    for field in ("actions", "triage"):
+        data.pop(field, None)
+    data.update(asked=data.get("asked", 0) + 1, round=0)
+    save(s.p, s.db, task["id"], data)
+    return Request("plan", missing=f"A repair needs an observation of the original. {wanted}")
+
+
+def unblock(s, task, data, gaps):
+    """Give a missing implementation one diagnosed repair instead of parking the case on ownership."""
+    key = task["id"]
+    details = " ".join(item["detail"] for item in gaps if item["kind"] == "ownership")
+    if not details or key in s.preparing or data.get("unblocked", 0) >= UNBLOCKS:
+        return
+    for field in ("borrow", "located", "actions"):
+        data.pop(field, None)
+    s.borrowed.pop(key, None)
+    data.update(unblock=f"The source does not support this yet. {details}", unblocked=data.get("unblocked", 0) + 1)
+    save(s.p, s.db, key, data)
+    raise Request("triage", failure=data["unblock"],
+                  locate="No experiment can measure this before the source changes. Give the smallest actions "
+                         "that provide it with the original behavior. Name source outside the editable files in handoff.")
+
+
+def needed(s, data):
+    """Until the source supports the measurement, that is the first discrepancy."""
+    if not (text := data.get("unblock")):
+        return
+    if s.trial_files:
+        raise Request("plan", missing=f"The source changed for this gap. {text}")
+    raise ValueError(text)
 
 
 def plan_captures(p, task, plan):
@@ -492,6 +537,7 @@ async def evaluate(s, task, folder, missing):
     if not missing.names(task.get("missing_marker", "")):
         raise missing
     if not (plan := data.get("plan")):
+        needed(s, data)
         raise Request("plan", missing=str(missing))
     try:
         validate_plan(p, task, plan)
@@ -575,6 +621,7 @@ async def evaluate(s, task, folder, missing):
         raise Request("review", failure=failures[0]["error"], step=failures[0]["step"],
                       failures=failures, logs=logs, experiments=receipts,
                       measurement_logs=measurements, credited=sorted(credit))
+    needed(s, data)
     gaps = [f for f in task["comparison"]["fields"] if f not in covered]
     if task.get("external_evidence"):
         raise EvidenceUnavailable(task["external_evidence"], [gap("signoff", task["external_evidence"])])
@@ -585,6 +632,8 @@ async def evaluate(s, task, folder, missing):
         # A changed input can justify one new plan. A failed experiment above
         # still goes through review and repair, even on a partial plan.
         if has_gap(plan) and not data.get("revisit_gap"):
+            if not s.trial_files:
+                unblock(s, task, data, plan_gaps(task, plan))
             raise PartialEvidence(reason, plan_gaps(task, plan))
         raise Request("plan", missing=reason, experiments=receipts, logs=logs)
     stamp = fingerprint(p, task, plan)
@@ -611,8 +660,8 @@ def readers(s, task, before, result):
     from .freshness import scan, stamp
 
     names = {edit["path"] for edit in result["edits"]}
-    # Nothing shows yet which patterns or imports a new file will match.
-    new, found = any(before[name] is None for name in names), []
+    # Nothing shows yet which patterns or imports a new file will match. No case names shared source.
+    new, found = any(before[name] is None or s.p.shared(name) for name in names), []
     with scan():
         for other in s.p.tasks:
             if other.get("evidence_gate") or other["id"] == task["id"]:
@@ -633,7 +682,7 @@ async def inspect(s, task, before, result, failure, folder):
     if not edited(s.p, task, before, result):
         return  # The trial reports an empty proposal.
     others = readers(s, task, before, result)
-    if task.get("evidence_gate") and not others:
+    if task.get("evidence_gate") and not others and not state(s.p, s.db, task["id"]).get("unblock"):
         return  # Only its own evidence review can accept these edits.
     # The verdict is never stored. The trial refuses these edits once a file differs from base.
     await consult(s, task, Request("diff", edits=result["edits"], explanation=result["summary"], base=before,
@@ -731,11 +780,13 @@ async def consult(s, task, req, folder):
         actions = answer["actions"]
         require(len(actions) <= 8 and all(a.strip() for a in actions), "Invalid repair steps")
         wanted = answer.get("handoff") or []
-        if wanted and not data.get("borrow"):
-            try:
-                data["borrow"] = s.lend(task, wanted)
-            except ValueError as exc:
-                raise EvidenceUnavailable(f"{note} {exc}", [gap("ownership", f"{exc}. {note}")]) from exc
+        try:
+            new = s.extend(task, data, wanted)
+        except ValueError as exc:
+            raise EvidenceUnavailable(f"{note} {exc}", [gap("ownership", f"{exc}. {note}")]) from exc
+        if request := observation_request(s, task, data, (answer.get("evidence") or "").strip()):
+            raise request
+        if new:
             actions = actions or [f"Change {', '.join(data['borrow'])} as diagnosed. {note}"]
         if not (p.items[key]["files"] or data.get("borrow")):
             raise EvidenceUnavailable(note, [gap("ownership", f"No editable source located. {note}")])
@@ -755,6 +806,7 @@ async def consult(s, task, req, folder):
             if data["round"] == 1 and not has_gap(answer) and not task.get("external_evidence"):
                 raise Request("plan", missing=answer["blocker"] or note)
             reason = answer["blocker"] or note
+            unblock(s, task, data, stated_gaps(answer, fields))
             raise EvidenceUnavailable(reason, stated_gaps(answer, fields) or [gap("evidence", reason)])
         if isinstance(answer["steps"], list):
             # Reviewed measurements survive a revised plan, whatever the planner returns.
@@ -789,6 +841,7 @@ async def consult(s, task, req, folder):
         data["credit"], rows = add_credit(p, task, data, cited, logs)
         if verdict == "blocked":
             save(p, db, key, data)
+            unblock(s, task, data, stated_gaps(answer, task["comparison"]["fields"]))
             raise EvidenceUnavailable(note, stated_gaps(answer, task["comparison"]["fields"])
                                       or [gap("evidence", note)])
         if verdict == "repair" and req.context["failure"]:
