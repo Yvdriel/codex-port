@@ -10,6 +10,7 @@ game = "Counter"
 goal = "A counter advances once per step"
 workers = 4
 timeout = 600
+repairs_per_file = 1  # Up to 8. Overlapping repairs of one file land one by one.
 
 [checks.step]
 argv = ["python3", "check.py"]

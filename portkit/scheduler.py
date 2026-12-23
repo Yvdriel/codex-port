@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from . import freshness, implementation, progress, verification as v
 from .baseline import migrate
-from .integration import EvidenceUnavailable, Mismatch, apply, atomic, check, hashes, lease_name, reconcile, restore
+from .integration import EvidenceUnavailable, Mismatch, apply, atomic, check, edited, hashes, lease_name, reconcile, restore
 from .project import Project, event, meta, put, require
 from .worker import run_worker
 
@@ -24,6 +24,10 @@ REJECTED = 40000  # Characters of undone edits the next attempt may read.
 
 class PrerequisiteChanged(Exception):
     """Another writer invalidated a prerequisite while this proposal waited."""
+
+
+class Outdated(RuntimeError):
+    """A repair that landed meanwhile overlaps this one or already solved its failure."""
 
 
 class CheckFailure(ValueError):
@@ -159,7 +163,8 @@ class Scheduler:
         self.gates = {t["evidence_gate"]: t for t in project.tasks if "evidence_gate" in t}
         self.unlocks = downstream(project)
         self.borrowed = {}
-        self.editing = {}  # Per file, the case that is changing it.
+        self.editing = {}  # Per file, the cases that are changing it.
+        self.rebasing = False  # A failing check runs again on files that moved, before the edit lands.
         self.queued = {}  # Per case waiting for such files, their names. Longest wait first. They hold no worker.
         prefix = v.state_key(project, "")
         saved = db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",)).fetchall()
@@ -447,14 +452,55 @@ class Scheduler:
                 if journal.exists():
                     raise UnfinishedIntegration("Unfinished integration. Inspect integration.json")
 
+    def rebase(self, task, before, result):
+        """What the files hold now, if the exact edits still fit. Repairs of one file may overlap in time."""
+        now = hashes(self.p, task["files"])
+        if now == before or self.p.sharing == 1:
+            return before  # Applying reports a file that moved although nobody shares it.
+        try:
+            edited(self.p, task, now, result)
+        except ValueError as exc:
+            raise Outdated(f"Another repair changed these lines. Recheck first. {exc}") from exc
+        return now
+
+    async def still_fails(self, task, control, folder):
+        """Whether a repair is still needed on files that moved. Returns how far the failing check gets now."""
+        key = task["id"]
+        folder.mkdir(parents=True)
+        self.rebasing = True
+        try:
+            await self.control(control, folder)
+        except EvidenceUnavailable:
+            pass
+        except v.Request as request:
+            data = v.state(self.p, self.db, key)
+            steps = data.get("plan", {}).get("steps", ())
+            left = [v.step_id(steps[item["step"] - 1]) for item in request.context.get("failures") or ()]
+            if 0 < data.get("repair", 0) <= len(steps) and v.step_id(steps[data["repair"] - 1]) in left:
+                data["failing"] = left  # What another repair solved is no merit of this one.
+                v.save(self.p, self.db, key, data)
+                return None
+        except ValueError as exc:
+            return getattr(exc, "progress", None)
+        finally:
+            self.rebasing = False
+        raise Outdated("Another repair changed what fails here. Recheck first.")
+
     @asynccontextmanager
-    async def trial(self, task, folder, before, result, fixes, *, early=False):
-        """Keep provisional changes isolated until their required checks finish. Fixes names what failed."""
+    async def trial(self, task, folder, before, result, fixes, *, early=False, failed="", reached=None, moved=False):
+        """Keep provisional changes isolated until their required checks finish. Fixes names what failed.
+
+        Yields how far the failed check got without the edits.
+        """
         key = task["id"]
         self.record(key, "integrating", "Proposal ready. Waiting for exclusive integration.")
         async with self.writing():
             if not early and not self.ready(task):
                 raise PrerequisiteChanged
+            freshness.forget()
+            before, base = self.rebase(task, before, result), before
+            if failed and (moved or before != base):
+                reached = await self.still_fails(task, failed, folder / "checks" / "moved")
             self.ran.clear()  # Checks that ran during the wait saw the files before this edit.
             with progress.own(self):
                 after = apply(self.p, task, before, result, folder)
@@ -467,7 +513,7 @@ class Scheduler:
                 lent = set(after).intersection(task.get("borrowed", ()))
                 if not early:
                     self.judge(key, lent)
-                yield after
+                yield reached
                 # Nothing measures a change that only makes a measurement possible. Shared source names no case.
                 wide = fixes == task.get("evidence_gate") or any(map(self.p.shared, after))
                 await self.guard_verified(after, lent, folder / "checks" / "owners", wide)
@@ -754,12 +800,13 @@ class Scheduler:
         The longest wait goes first. Otherwise a case that needs many files never finds them all free.
         """
         key, names = task["id"], {name.casefold() for name in task["files"]}
-        if all(self.editing.get(name) == key for name in names):
+        if all(key in self.editing.get(name, ()) for name in names):
             return  # The next in line waits for this case.
 
         def holders():
             earlier = itertools.takewhile(lambda other: other != key, self.queued)
-            return ({self.editing[name] for name in names if self.editing.get(name, key) != key}
+            full = [others for name in names if len(others := self.editing.get(name, set()) - {key}) >= self.p.sharing]
+            return (set().union(*full)
                     | {other for other in earlier if names & self.queued[other]})
 
         if found := holders():
@@ -771,7 +818,11 @@ class Scheduler:
                     await asyncio.sleep(0.2)
             finally:
                 del self.queued[key]
-        self.editing.update(dict.fromkeys(names, key))
+        self.edit(key, names)
+
+    def edit(self, key, names):
+        for name in names:
+            self.editing.setdefault(name, set()).add(key)
 
     async def attempt(self, task, row):
         key = task["id"]
@@ -927,11 +978,13 @@ class Scheduler:
             if not self.ready(task):
                 self.record(key, "pending", "Prerequisite changed during repair")
                 return
+            before, base = self.rebase(task, before, result), before
             await v.inspect(self, task, before, result, discrepancy, folder)
             deferred = None
-            async with self.trial(task, folder, before, result, fixes):
+            async with self.trial(task, folder, before, result, fixes, failed=failed_control,
+                                  reached=reached, moved=before != base) as reached:
                 checks = folder / "checks"
-                checks.mkdir()
+                checks.mkdir(exist_ok=True)
                 if self.build_check and self.build_check not in task["checks"]:
                     await self.run_check(self.build_check, checks)
                 # A later missing proof is distinct from a failed regression.
@@ -983,7 +1036,7 @@ class Scheduler:
             else:
                 self.excused.add((key, exc.control))
                 self.record(key, "pending", exc)
-        except Halted as exc:
+        except (Halted, Outdated) as exc:
             self.record(key, "pending", exc)
         except (PermissionError, FileNotFoundError) as exc:
             self.fail(key, exc, permanent=True, kind="environment")
@@ -1105,7 +1158,7 @@ class Scheduler:
                         del self.active[key]
                         self.preparing.discard(key)
                         self.building.discard(key)
-                        self.editing = {name: k for name, k in self.editing.items() if k != key}
+                        self.editing = {name: left for name, keys in self.editing.items() if (left := keys - {key})}
                         future.result()
                 if time.monotonic() >= self.scan and not self.readers.writers:
                     # New evidence must not wait for an unrelated queue to drain.
@@ -1142,7 +1195,7 @@ class Scheduler:
                     if key in self.active or names & self.editing.keys() or any(
                             names & wanted for wanted in self.queued.values()):
                         continue
-                    self.editing.update(dict.fromkeys(names, key))
+                    self.edit(key, names)
                     self.building.add(key)
                     self.active[key] = asyncio.create_task(implementation.build(self, item))
                 # Drain ordinary work first. Replan stalled cases before declaring the queue blocked.

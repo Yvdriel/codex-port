@@ -114,6 +114,8 @@ class Project:
         self.timeout = self.config.get("timeout", 600)
         require(type(self.timeout) is int and 1 <= self.pool <= 32 and 1 <= self.timeout <= 7200,
                 "Invalid workers or timeout")
+        self.sharing = self.config.get("repairs_per_file", 1)
+        require(type(self.sharing) is int and 1 <= self.sharing <= 8, "Expected one to eight repairs_per_file")
         budget = self.config.get("budget", {})
         require(isinstance(budget, dict) and set(budget) <= {"tokens", "stall_tokens"}
                 and all(type(value) is int and value >= 0 for value in budget.values()),

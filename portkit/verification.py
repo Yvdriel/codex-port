@@ -628,7 +628,7 @@ async def evaluate(s, task, folder, missing):
         except ValueError as exc:
             # Outside a trial no edit is at fault. The planner replaces the rejected experiment.
             # A trial still runs the rest when more of them failed before it. Those may pass now.
-            partial = s.trial_files and len(data.get("failing", ())) > 1 and not isinstance(exc, InvalidInput)
+            partial = (s.trial_files or s.rebasing) and len(data.get("failing", ())) > 1 and not isinstance(exc, InvalidInput)
             if data.get("repair") == i and not partial and (s.trial_files or not isinstance(exc, InvalidInput)):
                 raise
             # A broken experiment must not hide the results of independent later steps.

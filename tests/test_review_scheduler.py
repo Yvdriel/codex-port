@@ -5,16 +5,17 @@ import sys
 import time
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 import test_port
 from test_unblocking import Base
 import test_verification
 from test_verification import plan, verdict
 from portkit import freshness
-from portkit.integration import EvidenceUnavailable
+from portkit.integration import EvidenceUnavailable, Mismatch
 from portkit.project import event, meta, put, snapshot
-from portkit.scheduler import Scheduler, execute
-from portkit.verification import save, state
+from portkit.scheduler import Outdated, Scheduler, execute
+from portkit.verification import Request, save, state, step_id
 
 SLOW = """
 import signal, sys, time
@@ -118,9 +119,30 @@ class LoanTests(Base):
             dict(path="src/engine.py", old="VALUE = 0", new="VALUE = 0 + 1")]))
         self.assertEqual(meta(f.db, "phase"), "complete")
 
+    def test_a_repair_gets_no_merit_for_experiments_another_one_solved(self):
+        f = self.fixture(test_verification.VerificationTests)
+        s, steps = Scheduler(f.p, f.db), [plan(test=name)["steps"][0] for name in ("one", "two", "three")]
+        ids = [step_id(step) for step in steps]
+
+        def failing(*numbers):
+            return Request("review", failure="x", failures=[dict(step=n, error="x") for n in numbers])
+
+        def run(error):
+            save(f.p, f.db, "demo", dict(plan=dict(plan(), steps=steps), repair=2, failing=ids))
+            with patch.object(s, "control", side_effect=error):
+                got = asyncio.run(s.still_fails(f.task, "proof", f.p.local / "runs" / uuid4().hex))
+            self.assertFalse(s.rebasing)
+            return got, state(f.p, f.db, "demo")["failing"]
+
+        self.assertEqual(run(failing(2, 3)), (None, ids[1:]))
+        self.assertEqual(run(Mismatch("later", 7)), (7, ids))
+        for solved in (None, failing(1, 3), Request("review", failure=""), EvidenceUnavailable("gone")):
+            with self.assertRaisesRegex(Outdated, "changed what fails here"):
+                run(solved)
+
     def test_the_longest_wait_for_files_goes_first(self):
         s, got = Scheduler(self.f.p, self.f.db), []
-        s.editing = {"x": "a"}
+        s.editing = {"x": {"a"}}
 
         async def claim(key, *names):
             await s.claim({"id": key, "files": names})
@@ -145,6 +167,46 @@ class LoanTests(Base):
             asyncio.run(asyncio.wait_for(scenario(), 5))
         self.assertEqual(got, ["other", "a", "wide", "late"])
         self.assertEqual(s.queued, {})
+
+    def share(self, start, *fixes):
+        """Two cases need their own line of one file. Both ask a worker before either lands."""
+        f = self.f
+        f.p.sharing, turns, both = 2, [], asyncio.Event()
+        (f.root / "counter.txt").write_text(start)
+        for task, name, line in zip(f.p.tasks, ("one", "two"), ("a=1", "b=1")):
+            code = f"import sys; sys.exit({line!r} not in open('counter.txt').read().split() or print('MET'))"
+            f.p.checks[name] = {"argv": [sys.executable, "-c", code], "pass": "MET"}
+            task.update(files=["counter.txt"], checks=[name], needs=[])
+        left = {"a": list(fixes[0]), "b": list(fixes[1])}
+
+        async def worker(p, task, *args):
+            turns.append(task["id"])
+            if len(turns) == 2:
+                both.set()
+            await both.wait()
+            if len(turns) == 2 and task["id"] == "b":
+                await asyncio.sleep(0.5)  # The first case lands in between.
+            old, new = left[task["id"]].pop(0)
+            return dict(FIX, edits=[dict(path="counter.txt", old=old, new=new)])
+
+        asyncio.run(asyncio.wait_for(execute(f.p, f.db, "start", test_port.approving(worker)), 20))
+        self.assertEqual(meta(f.db, "phase"), "complete", [tuple(r) for r in f.db.execute("SELECT task,status,note FROM events")])
+        return turns, (f.root / "counter.txt").read_text()
+
+    def test_repairs_of_different_lines_share_a_file(self):
+        self.assertEqual(self.share("a=0 b=0", [("a=0", "a=1")], [("b=0", "b=1")]), (["a", "b"], "a=1 b=1"))
+        self.assertFalse(self.f.db.execute("SELECT 1 FROM events WHERE note LIKE 'Another repair%'").fetchone())
+
+    def test_overlapping_repairs_recheck_without_a_failure(self):
+        turns, text = self.share("a=0 b=0", [("a=0 b=0", "a=1 b=0")], [("a=0 b=0", "a=0 b=1"), ("b=0", "b=1")])
+        self.assertEqual((turns, text), (["a", "b", "b"], "a=1 b=1"))
+        self.assertTrue(self.f.db.execute("SELECT 1 FROM events WHERE note LIKE 'Another repair changed these lines%'").fetchone())
+        self.assertFalse(self.f.db.execute("SELECT 1 FROM events WHERE status IN ('retry','replan')").fetchone())
+
+    def test_a_repair_nobody_needs_anymore_is_dropped(self):
+        turns, text = self.share("a=0 b=0 c=0", [("a=0 b=0", "a=1 b=1")], [("c=0", "c=0 b=1")])
+        self.assertEqual((turns, text), (["a", "b"], "a=1 b=1 c=0"))
+        self.assertTrue(self.f.db.execute("SELECT 1 FROM events WHERE note LIKE 'Another repair changed what fails%'").fetchone())
 
     def test_cases_check_a_shared_file_together_but_repair_it_in_turn(self):
         f = self.f

@@ -121,6 +121,7 @@ async def build(s, task):
         if result["outcome"] == "blocked" or not result["edits"]:
             finish(result["summary"], "declined")
             return
+        before = s.rebase(task, before, result)
         await inspect(s, task, before, result, prior, folder)
         await integrate(s, task, folder, before, result)
         finish("Offline checks passed. Awaiting verification. " + result["summary"], "applied")
