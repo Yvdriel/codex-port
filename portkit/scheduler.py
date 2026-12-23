@@ -17,6 +17,7 @@ from .worker import run_worker
 
 GUARD_SECONDS = 120  # After this, a trial starts no more checks of other cases. Their cases only reopen.
 LOANS = 8  # Lent files per repair.
+QUIET = 3600  # Seconds without model turns after the account ran out. Credits can arrive before the reset.
 REPAIRS, TOTAL_REPAIRS = 2, 12  # Retained repairs per launch, of one check or experiment and of one case.
 REJECTED = 40000  # Characters of undone edits the next attempt may read.
 
@@ -139,6 +140,7 @@ class Scheduler:
         self.generated = {}  # Per input, the content a check last wrote.
         self.reopened = {}  # Per case, the check output that reopened it since the last progress.
         self.outages = {}  # Per case, consecutive quota errors. They say nothing about the case itself.
+        self.quiet, self.refused = 0, ""  # Until when no turn starts, and what the account said.
         self.refusals = {}  # The same for reviewers. A new proposal does not show that they have quota again.
         self.judged = {}  # Per case, the tracked inputs its current check batch started from.
         self.moves = {}  # Per case, rechecks for moved inputs and their names, until it passes or repairs. "" is final() and lasts.
@@ -242,6 +244,8 @@ class Scheduler:
         async with self.slots:
             if reason := self.overspent():
                 raise Halted(reason)
+            if time.time() < self.quiet:
+                raise RuntimeError(self.refused)
             async with asyncio.timeout(self.p.timeout):
                 answer = await self.worker(self.p, task, failures, last, folder, report)
             reviewed = task.get("assignment") in ("review", "diff")
@@ -383,6 +387,8 @@ class Scheduler:
             freshness.refresh(self.p, self.db)
             for row in self.db.execute("SELECT id FROM jobs WHERE status IN ('working','checking','planning','reviewing','integrating')").fetchall():
                 event(self.db, row[0], "pending", "Recovered incomplete attempt. Recheck first.")
+            if mode == "resume":
+                self.db.execute("UPDATE jobs SET retry=0")  # Someone may have added credits.
             put(self.db, "sessions", "0")
             self.baseline(mode)
             event(self.db, "", "running", mode)
@@ -393,6 +399,14 @@ class Scheduler:
         note = str(error) or type(error).__name__
         quota = isinstance(error, RuntimeError) and any(
             x in note.lower() for x in ("rate limit", "usage limit", "429", "quota"))
+        if quota and "usage limit" in note.lower() and "try again" in note.lower():
+            # The whole account is out, for hours or days. No case is at fault, so none parks.
+            if time.time() >= self.quiet:
+                self.quiet, self.refused = time.time() + QUIET, note
+            with self.db:
+                self.db.execute("UPDATE jobs SET retry=? WHERE id=?", (self.quiet + uniform(0, 1), key))
+                event(self.db, key, "retry", note)
+            return
         with self.db:
             n, stage = self.db.execute("SELECT failures,status FROM jobs WHERE id=?", (key,)).fetchone()
             if quota:
@@ -1114,7 +1128,9 @@ class Scheduler:
                     continue
                 # Reserve room for evidence and regular repairs while independent
                 # builders use disjoint scopes. Never relax readiness for acceptance.
-                candidates = [t for t in implementation.candidates(self, rows, done) if self.chosen(t["id"])]
+                quiet = time.time() < self.quiet
+                candidates = [t for t in implementation.candidates(self, rows, done)
+                              if self.chosen(t["id"]) and not quiet]
                 self.delayed_builds = {key for key in self.delayed_builds if self.chosen(key)}
                 waiting = bool(self.delayed_builds)
                 early = {t["id"] for t in candidates} | self.delayed_builds
@@ -1154,7 +1170,7 @@ class Scheduler:
                     with self.db:
                         put(self.db, "queue", json.dumps(queue))
                 ahead = self.p.config.get("verification", {}).get("lookahead", 0)
-                if ahead and self.active and not candidates and not self.building:
+                if ahead and self.active and not quiet and not candidates and not self.building:
                     upcoming = set(self.active) - self.preparing
                     for item in self.p.tasks:
                         if not self.room() or len(self.preparing) >= ahead:

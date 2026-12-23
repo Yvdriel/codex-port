@@ -46,6 +46,42 @@ class Recovery(unittest.TestCase):
             s.fail("a", RuntimeError("429"))
             self.assertEqual(f.state()["tasks"][0]["status"], "blocked")
 
+    def test_an_account_without_credits_waits_and_parks_nothing(self):
+        f, asked, now = self.fixture(), [], [100.0]
+        refused = "{'message': 'You’ve hit your usage limit. Buy credits or try again at Dec 27th, 2026 5:36 AM.'}"
+
+        async def worker(p, task, *args):
+            asked.append((now[0], task["id"]))
+            if now[0] < 8000:
+                raise RuntimeError(refused)
+            return dict(outcome="proposed", summary="Right",
+                        edits=[dict(path="counter.txt", old="0", new="1")])
+
+        async def attempt(s):
+            await s.attempt(f.p.items["a"], f.db.execute("SELECT * FROM jobs WHERE id='a'").fetchone())
+            return f.db.execute("SELECT status,failures,retry FROM jobs WHERE id='a'").fetchone()
+
+        s = Scheduler(f.p, f.db, test_port.approving(worker))
+        with patch("portkit.scheduler.time.time", side_effect=lambda: now[0]), \
+                patch("portkit.scheduler.uniform", return_value=0):
+            for start in range(100, 100 + 7 * 3600, 3600):
+                now[0] = start
+                if start >= 8000:
+                    break
+                self.assertEqual(tuple(asyncio.run(attempt(s))), ("retry", 0, start + 3600))
+                now[0] += 10  # Inside the hour nothing asks again and the hour does not move.
+                self.assertEqual(tuple(asyncio.run(attempt(s))), ("retry", 0, start + 3600))
+            self.assertEqual([at for at, _ in asked], [100, 3700, 7300])
+            self.assertEqual(s.outages, {})
+            self.assertEqual(asyncio.run(attempt(s))["status"], "verified")
+
+    def test_resume_asks_a_waiting_account_at_once(self):
+        f = self.fixture()
+        f.db.execute("UPDATE jobs SET status='retry', retry=9e9")
+        f.db.commit()
+        Scheduler(f.p, f.db).start("resume")
+        self.assertEqual([tuple(row) for row in f.db.execute("SELECT DISTINCT retry FROM jobs")], [(0,)])
+
     def test_quota_errors_do_not_use_up_repairs(self):
         f = self.fixture()
         f.p.config["verification"] = {"lookahead": 0}
