@@ -148,6 +148,13 @@ it there on first use, because a new capture reopens parked cases. With a
 recorder every check in `references` runs outside the reference lane and must
 refuse to observe the reference itself.
 
+Optional `[models]` and `[efforts]` tables set the Codex model and reasoning
+effort per role (`focus`, `build`, `lead`) or per job (`plan`, `review`,
+`triage`, `diff`, `native`). A job wins over a role. `native` is a repair of a
+case whose comparison kind is native. Changing them changes the plan version.
+Higher effort takes longer. Top-level `timeout` ends one model turn, after 600
+seconds by default. Use about 1800 with `high`.
+
 An optional top-level `[budget]` table takes `tokens` and `stall_tokens` as
 non-negative integers. `tokens` caps reported tokens per start or resume.
 `stall_tokens` stops model work after that many tokens without progress.

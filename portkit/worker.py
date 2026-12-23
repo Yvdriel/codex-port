@@ -44,10 +44,21 @@ RESULT = obj(outcome={"type": "string", "enum": ["proposed", "blocked"]},
              summary=TEXT, edits={"type": "array", "items": obj(path=TEXT, old=TEXT, new=TEXT)},
              handoff={"type": "array", "items": TEXT})
 DEFAULTS = {"focus": "gpt-6-luna", "build": "gpt-6.2-sol", "lead": "gpt-6.3-astra"}
+JOBS = ("plan", "review", "triage", "diff", "native")  # More specific than a role. Native is a repair.
 
 
-def choose(models, config, role, escalated):
-    wanted = config.get("models", {}).get(role, DEFAULTS[role])
+def job(task):
+    """What the profile may tune separately from the role of the case."""
+    native = (task.get("comparison") or {}).get("kind") == "native"
+    return task.get("assignment") or ("native" if native else None)
+
+
+def choose(models, config, role, escalated, job=None):
+    def setting(table):
+        names = config.get(table, {})
+        return names.get(role) if escalated else names.get(job) or names.get(role)
+
+    wanted = setting("models") or DEFAULTS[role]
     model = next((m for m in models if m["model"] == wanted), None)
     if not model:
         model = next((m for m in models if m.get("isDefault")), None)
@@ -58,6 +69,8 @@ def choose(models, config, role, escalated):
     if ranked:
         effort = ranked[-1] if escalated else ranked[0] if role == "focus" else (
             "medium" if "medium" in ranked else effort)
+        if not escalated and setting("efforts") in efforts:
+            effort = setting("efforts")
     return model["model"], effort
 
 
@@ -155,7 +168,7 @@ async def run_worker(project, task, failures, last, folder, report, command=None
                 await send({"method": "initialized"})
                 catalog = await request("model/list", limit=100)
                 role = "lead" if failures >= 2 else task.get("role", "build")
-                model, effort = choose(catalog["data"], project.config, role, failures >= 2)
+                model, effort = choose(catalog["data"], project.config, role, failures >= 2, job(task))
                 settings = await request("config/read", cwd=str(project.root), includeLayers=False)
                 servers = settings["config"].get("mcp_servers") or {}
                 config = {"model_auto_compact_token_limit": 48000, "features.apps": False,

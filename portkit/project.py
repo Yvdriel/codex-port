@@ -119,6 +119,12 @@ class Project:
                 and all(type(value) is int and value >= 0 for value in budget.values()),
                 "Invalid budget. Use non-negative integers for tokens and stall_tokens")
         require(type(self.config.get("exact_markers", False)) is bool, "Expected a boolean exact_markers")
+        from .worker import DEFAULTS, JOBS
+        for name in ("models", "efforts"):
+            table = self.config.get(name, {})
+            require(isinstance(table, dict) and set(table) <= {*DEFAULTS, *JOBS}
+                    and all(isinstance(value, str) and value for value in table.values()),
+                    f"Invalid {name}. Use {', '.join((*DEFAULTS, *JOBS))}")
         self.checks = self.config["checks"]
         for key, check in self.checks.items():
             if "unavailable_exit" in check:
