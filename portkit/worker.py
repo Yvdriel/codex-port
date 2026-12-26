@@ -315,7 +315,8 @@ async def run_claude(project, task, failures, last, folder, report, command):
     prompt += """
 
 You have only Read, Grep and Glob, inside this project. There is no shell. Grep omits very
-long matching lines, so Read the file at that line instead. Binary files cannot be decoded."""
+long matching lines, so Read the file at that line instead. It also skips git-ignored files,
+such as captures and disassembly, unless you name their path. Binary files cannot be decoded."""
     command = command or ["claude"]
     options = ["-p", "--model", model, "--effort", effort, "--output-format", "stream-json", "--verbose",
                "--json-schema", json.dumps(schema), "--restricted", "--strict-mcp-config",
