@@ -388,6 +388,17 @@ unavailable_exit=77
             with self.assertRaises(ValueError):
                 validate_plan(self.p, self.task, proposal)
 
+    def test_measurement_that_never_repeats_goes_to_the_planner(self):
+        script = self.root / "run.py"
+        script.write_text(script.read_text().replace(
+            """print('PORT_MEASUREMENT {"value":1}')""",
+            """print('PORT_MEASUREMENT {"value":%d}' % (1 if spec['test'] == 'better' else len(path.read_text())))"""))
+        result = self.simulate([plan(), verdict(), verdict(), plan(test="better"), verdict()])
+        self.assertEqual(self.calls, ["plan", "review", "review", "plan", "review"])
+        self.assertEqual(result["tasks"][0]["status"], "verified")
+        self.assertTrue(self.db.execute("SELECT 1 FROM events WHERE status='planning' AND note LIKE "
+                                        "'%differ between two runs of the same build: value.%'").fetchone())
+
     def test_measurements_must_match_each_native_field(self):
         from portkit.verification import bind_coverage
         task = self.p.items["demo"]

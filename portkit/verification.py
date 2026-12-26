@@ -691,9 +691,13 @@ async def evaluate(s, task, folder, missing):
         except (ValueError, KeyError, TypeError):
             pass  # The old citation no longer matches the current output.
     if not bound or bound != data.get("measurements"):
-        if data.get("approved") == stamp and data.get("reviews", 0) >= 3:
-            note = "Repeated checks changed the reviewed measurements"
-            raise EvidenceUnavailable(note, [gap("conflict", note)])
+        if data.get("approved") == stamp and data.get("reviews", 0) >= 2:
+            # Same plan, same inputs, other output, twice. A third review would accept it and fail here again.
+            moved = sorted(f for f, value in data["measurements"].items() if (bound or {}).get(f) != value)
+            raise Request("plan", missing="The reviewed measurements differ between two runs of the same build: "
+                          f"{', '.join(moved)}. Find the value that changes. Keep every step and assertion, and "
+                          "print a stable form of names, process numbers or times. If the behavior itself "
+                          "varies, measure the cause instead.", logs=logs, measurement_logs=measurements)
         raise Request("review", failure="", logs=logs, experiments=receipts,
                       measurement_logs=measurements, stamp=stamp, credited=sorted(credit))
     report = {"case": key, "stamp": stamp, "review": data["report"], "checks": logs,
