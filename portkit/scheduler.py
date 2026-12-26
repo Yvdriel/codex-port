@@ -274,9 +274,15 @@ class Scheduler:
         self.borrowed[own["id"]] = paths
         return paths
 
-    def extend(self, task, data, wanted):
-        """Lend what a repair still lacks. The limit on lent files ends this."""
+    def extend(self, task, data, wanted, *, anew=False):
+        """Lend what a repair still lacks. The limit on lent files ends this.
+
+        Files stay lent after an edit in them is kept. Once per recheck, a new diagnosis
+        that no longer fits beside them gets the files it names instead.
+        """
         held = data.get("borrow") or []
+        if anew and not data.get("relent") and len({*held, *wanted}) > LOANS >= len(set(wanted)):
+            held, data["relent"] = [], True
         if not (new := [name for name in wanted if name not in held]):
             return []
         data["borrow"] = self.lend(task, [*held, *new])

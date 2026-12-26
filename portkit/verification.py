@@ -834,7 +834,7 @@ async def consult(s, task, req, folder):
         require(len(actions) <= ACTIONS and all(a.strip() for a in actions), "Invalid repair steps")
         wanted = answer.get("handoff") or []
         try:
-            new = s.extend(task, data, wanted)
+            new = s.extend(task, data, wanted, anew=True)
         except ValueError as exc:
             raise EvidenceUnavailable(f"{note} {exc}", [gap("ownership", f"{exc}. {note}")]) from exc
         if request := observation_request(s, task, data, (answer.get("evidence") or "").strip()):

@@ -293,7 +293,7 @@ def reconsider(s, rows, done, previous=()):
             # Keep completed measurements, the old plan and report for rechecking.
             # An updated planner can then ask only for what is still missing.
             for field in ("actions", "triage", "reconsidered", "approved", "repair", "reviews", "turns",
-                          "unblock", "unblocked", "asked"):
+                          "unblock", "unblocked", "asked", "relent"):
                 data.pop(field, None)
             data["round"] = 0
             data["revisit_gap"] = bool(meta(db, pin)) and v.has_gap(data.get("plan", {}))

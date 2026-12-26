@@ -167,6 +167,18 @@ class SharedTests(unittest.TestCase):
             s.extend(task, data, [f"src/{name}.py" for name in "abcdefg"])
         self.assertEqual(data["borrow"], ["src/engine.py", "src/extra.py"])
 
+    def test_a_new_diagnosis_replaces_a_full_loan_once(self):
+        s, task = Scheduler(self.p, self.db), self.p.items["demo"]
+        full = [f"src/old{i}.py" for i in range(8)]
+        data = {"borrow": full}
+        with self.assertRaisesRegex(ValueError, "one to 8"):
+            s.extend(task, data, ["src/engine.py"])
+        self.assertEqual(s.extend(task, data, ["src/engine.py"], anew=True), ["src/engine.py"])
+        self.assertEqual(data["borrow"], ["src/engine.py"])
+        data["borrow"] = full
+        with self.assertRaisesRegex(ValueError, "one to 8"):
+            s.extend(task, data, ["src/extra.py"], anew=True)
+
     def test_shared_edit_keeps_every_verified_case(self):
         """Shared source is in no stamp, so the trial has to try cases that never named it."""
         code = "from pathlib import Path; assert Path('src/engine.py').read_text() == '0'; print('OK')"
