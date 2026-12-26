@@ -121,6 +121,7 @@ class Project:
                 and all(type(value) is int and value >= 0 for value in budget.values()),
                 "Invalid budget. Use non-negative integers for tokens and stall_tokens")
         require(type(self.config.get("exact_markers", False)) is bool, "Expected a boolean exact_markers")
+        require(self.config.get("agent", "codex") in ("codex", "claude"), "Invalid agent. Use codex or claude")
         from .worker import DEFAULTS, JOBS
         for name in ("models", "efforts"):
             table = self.config.get(name, {})

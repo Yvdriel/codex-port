@@ -157,12 +157,19 @@ it there on first use, because a new capture reopens parked cases. With a
 recorder every check in `references` runs outside the reference lane and must
 refuse to observe the reference itself.
 
-Optional `[models]` and `[efforts]` tables set the Codex model and reasoning
+An optional top-level `agent` is `"codex"` (the default) or `"claude"`. It names
+the command line that runs every model turn. Changing it changes the plan
+version. Pause and run init first.
+
+Optional `[models]` and `[efforts]` tables set the model and reasoning
 effort per role (`focus`, `build`, `lead`) or per job (`plan`, `review`,
 `triage`, `diff`, `native`). A job wins over a role. `native` is a repair of a
 case whose comparison kind is native. Changing them changes the plan version.
 Higher effort takes longer. Top-level `timeout` ends one model turn, after 600
 seconds by default. Use about 1800 with `high`.
+With `agent = "claude"` only names that start with `claude-` count. Any other
+entry falls back to `claude-opus-5-6`. Its efforts are `low`, `medium`, `high`,
+`xhigh` and `max`.
 
 An optional top-level `shared` list names source that no case owns and that a
 repair may borrow, such as `shared = ["src/**/*.rs", "!src/driver.rs"]`. A
