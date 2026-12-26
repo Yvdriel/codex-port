@@ -596,8 +596,9 @@ async def evaluate(s, task, folder, missing):
         raise Request("plan", missing=" ".join(data["probe_failures"])[:4000])
     native = task["comparison"]["kind"] == "native"
     covered = set()
-    logs = {k: str((folder / (digest(k.encode())[:16] + ".log")).relative_to(p.root))
-            for k in task["checks"][:-1]}
+    # A recheck on moved files runs the gate alone, so the ordinary checks may have no log here.
+    ran = {k: folder / (digest(k.encode())[:16] + ".log") for k in task["checks"][:-1]}
+    logs = {k: str(log.relative_to(p.root)) for k, log in ran.items() if log.is_file()}
     receipts = []
     measurements = []
     failures, invalid = [], []

@@ -140,6 +140,22 @@ class LoanTests(Base):
             with self.assertRaisesRegex(Outdated, "changed what fails here"):
                 run(solved)
 
+    def test_a_gate_that_runs_alone_makes_the_logs_it_reads(self):
+        f = self.fixture(test_verification.VerificationTests)
+        f.p.checks["unit"] = {"argv": [sys.executable, "-c", "print('UNIT')"], "pass": "UNIT"}
+        f.p.items["demo"]["checks"] = ["unit", "proof"]
+        (f.root / "count").write_text("0")
+        s, folder, rows = Scheduler(f.p, f.db), f.p.local / "runs" / uuid4().hex, []
+        steps = [plan(checks=["unit"], test="")["steps"][0], plan()["steps"][0]]
+        save(f.p, f.db, "demo", dict(plan=dict(plan(), steps=steps), repair=2, failing=["x", step_id(steps[1])]))
+
+        def credit(p, task, data, logs):
+            rows.extend((r["check"], (p.root / r["log"]).is_file()) for r in logs)
+            return {}, []
+        with patch("portkit.verification.live_credit", credit):
+            asyncio.run(s.still_fails(f.p.items["demo"], "proof", folder))
+        self.assertEqual(rows, [("unit", True)])
+
     def test_the_longest_wait_for_files_goes_first(self):
         s, got = Scheduler(self.f.p, self.f.db), []
         s.editing = {"x": {"a"}}
