@@ -279,11 +279,22 @@ unavailable_exit=77
     def test_partial_plan_still_exposes_measured_repair(self):
         (self.root / "count").write_text("0")
         fix = dict(outcome="proposed", summary="Increment", edits=[dict(path="count", old="0", new="1")])
-        result = self.simulate([plan(blocker="Missing additional fixture"), verdict("repair"), fix])
-        self.assertEqual(self.calls, ["plan", "review", "implementation"])
+        gap = plan(blocker="Missing additional fixture")
+        result = self.simulate([gap, verdict("repair"), fix, gap])
+        self.assertEqual(self.calls, ["plan", "review", "implementation", "plan"])
         self.assertEqual((self.root / "count").read_text(), "1")
         self.assertEqual(result["tasks"][0]["status"], "evidence")
         self.assertFalse(list(self.p.local.rglob("receipt.json")))
+        self.simulate([], "resume")
+        self.assertEqual(len(self.calls), 4)
+
+    def test_a_repair_settles_what_was_only_asked_to_find_the_fault(self):
+        (self.root / "count").write_text("0")
+        fix = dict(outcome="proposed", summary="Increment", edits=[dict(path="count", old="0", new="1")])
+        result = self.simulate([plan(blocker="Missing samples before the fault"), verdict("repair"), fix,
+                                plan(), verdict()])
+        self.assertEqual(self.calls, ["plan", "review", "implementation", "plan", "review"])
+        self.assertEqual(result["phase"], "complete")
 
     def test_planner_timeout_never_assigns_implementation_triage(self):
         from portkit.scheduler import Scheduler

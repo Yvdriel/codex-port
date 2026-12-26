@@ -899,6 +899,9 @@ async def consult(s, task, req, folder):
             steps = data["plan"]["steps"]
             data.update(repair=req.context["step"], approved="",
                         failing=[step_id(steps[item["step"] - 1]) for item in req.context.get("failures", ())])
+            if has_gap(data["plan"]):
+                # The planner saw the fault. What it asked for may have been a way to find it.
+                data["revisit_gap"] = True
         elif verdict == "accept" and not req.context["failure"]:
             named = {row.get("field") for row in cited if isinstance(row, dict)}
             answer["coverage"] = cited + [row for row in rows if row["field"] not in named]
