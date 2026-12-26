@@ -435,6 +435,12 @@ unavailable_exit=77
             with self.assertRaises(ValueError):
                 bind_coverage(self.p, task, rows, logs)
 
+    def test_diagnosis_names_the_limit_it_is_held_to(self):
+        from portkit.verification import ACTIONS, ROLES
+        schema, text = ROLES["triage"]
+        self.assertEqual(schema["properties"]["actions"]["maxItems"], ACTIONS)
+        self.assertIn(f"at most {ACTIONS}.", text)
+
     def test_reviewer_cannot_accept_a_marker_alone(self):
         bad = verdict(measurement="PASS")
         result = self.simulate([plan(), bad, bad])

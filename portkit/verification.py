@@ -24,7 +24,8 @@ PLAN = obj(summary=TEXT, blocker=TEXT, gaps=array(GAP), probes=array(PROBE), ste
 REVIEW = obj(verdict={"type": "string", "enum": ["accept", "repair", "revise", "blocked"]},
              summary=TEXT, gaps=array(GAP), coverage=array(obj(field=TEXT, step={"type": "integer"},
              check=TEXT, measurement=TEXT, evidence=TEXT)))
-TRIAGE = obj(summary=TEXT, actions=array(TEXT), handoff=array(TEXT), evidence=TEXT)
+ACTIONS = 8  # Repair steps in one diagnosis.
+TRIAGE = obj(summary=TEXT, actions=dict(array(TEXT), maxItems=ACTIONS), handoff=array(TEXT), evidence=TEXT)
 DIFF = obj(verdict={"type": "string", "enum": ["accept", "reject"]}, summary=TEXT)
 KINDS = """capture for a missing original observation or recording, fixture for a missing
 local input, permission for an authorization only the owner can give, ownership for project
@@ -89,7 +90,8 @@ passing step fully demonstrates. Those rows keep their credit in later rounds.
 Use blocked only for an external prerequisite and classify it in gaps.
 Kinds: """ + KINDS + """. Leave gaps empty otherwise."""),
     "triage": (TRIAGE, """Diagnose why the current implementation attempt cannot progress.
-Read the saved failure and previous attempts. Split the repair into ordered, concrete actions.
+Read the saved failure and previous attempts. Split the repair into ordered, concrete actions,
+at most 8. Combine related changes and leave notes for the reader in summary.
 If the fault lies in project source outside the editable files, name those paths in handoff.
 A case with no editable files stays blocked unless handoff names the source at fault.
 The integrator can lend them for this one repair. Never name a check,
@@ -829,7 +831,7 @@ async def consult(s, task, req, folder):
         return
     if mode == "triage":
         actions = answer["actions"]
-        require(len(actions) <= 8 and all(a.strip() for a in actions), "Invalid repair steps")
+        require(len(actions) <= ACTIONS and all(a.strip() for a in actions), "Invalid repair steps")
         wanted = answer.get("handoff") or []
         try:
             new = s.extend(task, data, wanted)
