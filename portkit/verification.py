@@ -260,17 +260,20 @@ def validate_plan(p, task, plan):
         require(isinstance(probe["goal"], str) and probe["goal"].strip()
                 and isinstance(probe["fields"], list) and probe["fields"]
                 and set(probe["fields"]) <= fields, "Invalid or unknown probe measurement")
-        require(isinstance(probe["script"], str) and probe["script"].strip()
-                and len(probe["script"]) <= 32000, "Expected a probe script")
+        require(isinstance(probe["script"], str) and probe["script"].strip(), "Expected a probe script")
+        require(len(probe["script"]) <= 32000,
+                f"A probe script has {len(probe['script'])} characters. The limit is 32000")
         require(probe_input(p, probe["input"]).is_file(), f"Missing probe input: {probe['input']}")
-    for step in plan["steps"]:
+    for number, step in enumerate(plan["steps"], 1):
         require(isinstance(step["goal"], str) and step["goal"].strip()
                 and isinstance(step["fields"], list) and set(step["fields"]) <= fields
                 and step["fields"], "Invalid or unknown measurement")
         require(isinstance(step["checks"], list) and set(step["checks"]) <= allowed,
                 "Unapproved check")
         body = step["test"]
-        require(isinstance(body, str) and len(body) <= 32000 and (not body or cfg.get("runner"))
+        require(not isinstance(body, str) or len(body) <= 32000,
+                f"The test of step {number} has {len(body)} characters. The limit is 32000")
+        require(isinstance(body, str) and (not body or cfg.get("runner"))
                 and (body.strip() or step["checks"]), "Expected a check or an offline test")
         require(not body or body.strip(), "Empty test body")
     for item in plan.get("gaps", []):
@@ -886,8 +889,13 @@ async def consult(s, task, req, folder):
         except (ValueError, KeyError, TypeError) as exc:
             data.update(round=data.get("round", 0) + 1, note=f"Invalid evidence plan: {exc}")
             save(p, db, key, data)
-            if data["round"] == 1:
-                raise Request("plan", missing=data["note"]) from exc
+            if data["round"] == 1 or data.get("corrections", 0) < CORRECTIONS:
+                # A mistake in form says nothing about the game. Its author corrects it at no cost of a round.
+                if data["round"] > 1:
+                    data.update(corrections=data.get("corrections", 0) + 1, round=data["round"] - 1)
+                    save(p, db, key, data)
+                raise Request("plan", missing=f"{data['note']}. The refused answer is in {location}. Correct only "
+                              "that and return the whole plan.") from exc
             raise EvidenceUnavailable(data["note"], [gap("exhausted", data["note"])]) from exc
         old = data.get("plan", {})
         if all(old.get(name) == answer.get(name) for name in ("steps", "blocker", "gaps")) \

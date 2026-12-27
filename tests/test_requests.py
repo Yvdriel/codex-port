@@ -76,6 +76,16 @@ class RequestTests(unittest.TestCase):
         self.assertIn(WANT, self.base.briefs[2]["context"]["missing"])
         self.assertEqual(case["status"], "verified")
 
+    def test_a_plan_over_the_size_limit_goes_back_with_its_measure(self):
+        case = self.base.run_with(
+            dict(plan(), gaps=[]), verdict("revise"), dict(plan(test="x" * 32001), gaps=[]),
+            dict(plan(test="better"), gaps=[]), verdict("repair"), test_shared.fix(("count", "0", "1")), verdict())
+        self.assertEqual(self.base.calls[:4], ["plan", "review", "plan", "plan"])
+        text = self.base.briefs[3]["context"]["missing"]
+        self.assertIn("The test of step 1 has 32001 characters. The limit is 32000", text)
+        self.assertRegex(text, r"refused answer is in \S+/result\.json")
+        self.assertEqual(case["status"], "verified")
+
     def test_a_diagnosis_with_actions_repairs_before_the_plan_changes(self):
         both = dict(test_shared.triage(), plan="Step 1 is wrong")
         case = self.base.run_with(dict(plan(), gaps=[]), verdict("repair"), blocked(evidence=""), both,
