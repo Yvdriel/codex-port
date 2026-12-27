@@ -233,6 +233,11 @@ class ReviewTests(Base):
         result = self.f.simulate([self.edit("1"), verdict()])
         self.assertEqual((self.f.calls, result["phase"]), (["implementation", "review"], "complete"))
 
+    def test_retained_repair_restores_the_plans(self):
+        save(self.f.p, self.f.db, "demo", dict(plan=steps("measures"), round=3, repair=1, note="Step 1 fails"))
+        result = self.f.simulate([self.edit("1"), verdict("revise"), steps("builds"), verdict()])
+        self.assertEqual((self.f.calls, result["phase"]), (["implementation", "review", "plan", "review"], "complete"))
+
     def test_changed_input_resets_the_turns_of_a_verified_case(self):
         f = self.f
         (f.root / "count").write_text("1")

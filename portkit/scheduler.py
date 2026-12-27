@@ -534,7 +534,9 @@ class Scheduler:
                     if unblocked:
                         # The old plan could not measure this source. Only a new one can use the change.
                         data["revisit_gap"] = True
-                    if any([data.pop(field, 0) for field in ("turns", "asked", "rejected")]) or lent or unblocked:
+                    # The plans before a kept repair did their work. The next one starts with a full allowance.
+                    spent = [data.pop(field, 0) for field in ("turns", "asked", "rejected", "round", "corrections")]
+                    if any(spent) or lent or unblocked:
                         put(self.db, v.state_key(self.p, key), json.dumps(data))
                     self.moves.pop(key, None)
                     self.regressed.clear()
