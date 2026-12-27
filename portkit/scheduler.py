@@ -16,7 +16,7 @@ from .worker import run_worker
 
 
 GUARD_SECONDS = 120  # After this, a trial starts no more checks of other cases. Their cases only reopen.
-LOANS = 8  # Lent files per repair.
+LOANS = v.LOANS
 QUIET = 3600  # Seconds without model turns after the account ran out. Credits can arrive before the reset.
 REPAIRS, TOTAL_REPAIRS = 2, 12  # Retained repairs per launch, of one check or experiment and of one case.
 REJECTED = 40000  # Characters of undone edits the next attempt may read.

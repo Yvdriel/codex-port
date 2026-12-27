@@ -25,8 +25,9 @@ REVIEW = obj(verdict={"type": "string", "enum": ["accept", "repair", "revise", "
              summary=TEXT, gaps=array(GAP), coverage=array(obj(field=TEXT, step={"type": "integer"},
              check=TEXT, measurement=TEXT, evidence=TEXT)))
 ACTIONS = 8  # Repair steps in one diagnosis.
-TRIAGE = obj(summary=TEXT, actions=dict(array(TEXT), maxItems=ACTIONS), handoff=array(TEXT), evidence=TEXT,
-             plan=TEXT)
+LOANS = 12  # Lent files per repair.
+TRIAGE = obj(summary=TEXT, actions=dict(array(TEXT), maxItems=ACTIONS), handoff=dict(array(TEXT), maxItems=LOANS),
+             evidence=TEXT, plan=TEXT)
 DIFF = obj(verdict={"type": "string", "enum": ["accept", "reject"]}, summary=TEXT)
 KINDS = """capture for a missing original observation or recording, fixture for a missing
 local input, permission for an authorization only the owner can give, ownership for project
@@ -98,7 +99,8 @@ Kinds: """ + KINDS + """. Leave gaps empty otherwise."""),
     "triage": (TRIAGE, """Diagnose why the current implementation attempt cannot progress.
 Read the saved failure and previous attempts. Split the repair into ordered, concrete actions,
 at most 8. Combine related changes and leave notes for the reader in summary.
-If the fault lies in project source outside the editable files, name those paths in handoff.
+If the fault lies in project source outside the editable files, name those paths in handoff,
+no more than 12.
 A case with no editable files stays blocked unless handoff names the source at fault.
 The integrator can lend them for this one repair. Never name a check,
 test or evidence file. Leave handoff empty otherwise.
@@ -866,17 +868,20 @@ async def consult(s, task, req, folder):
         actions = answer["actions"]
         require(len(actions) <= ACTIONS and all(a.strip() for a in actions), "Invalid repair steps")
         wanted = answer.get("handoff") or []
+        refused = None
         try:
             new = s.extend(task, data, wanted, anew=True)
         except ValueError as exc:
-            raise EvidenceUnavailable(f"{note} {exc}", [gap("ownership", f"{exc}. {note}")]) from exc
+            new, refused = [], exc
         wrong = (answer.get("plan") or "").strip()
         if request := observation_request(s, task, data, (answer.get("evidence") or "").strip(), wrong):
-            if wrong and actions:
-                # A trial that must pass a wrong step drops every edit. The step goes first, the repair follows.
+            if actions:
+                # The plan goes first, the diagnosed repair follows. A trial with a wrong step drops every edit.
                 data.update(actions=actions, triage_report=location)
                 save(p, db, key, data)
             raise request
+        if refused:
+            raise EvidenceUnavailable(f"{note} {refused}", [gap("ownership", f"{refused}. {note}")]) from refused
         if new:
             actions = actions or [f"Change {', '.join(data['borrow'])} as diagnosed. {note}"]
         if not (p.items[key]["files"] or data.get("borrow")):

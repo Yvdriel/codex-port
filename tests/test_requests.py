@@ -76,6 +76,14 @@ class RequestTests(unittest.TestCase):
         self.assertIn(WANT, self.base.briefs[2]["context"]["missing"])
         self.assertEqual(case["status"], "verified")
 
+    def test_a_refused_loan_keeps_the_remark_about_a_wrong_step(self):
+        both = dict(test_shared.triage("run.py"), plan="Step 1 is wrong")
+        case = self.base.run_with(
+            dict(plan(), gaps=[]), verdict("repair"), blocked(evidence=""), both, dict(plan(test="better"), gaps=[]),
+            verdict("repair"), test_shared.fix(("count", "0", "1")), verdict())
+        self.assertEqual(self.base.calls[3:5], ["triage", "plan"])
+        self.assertEqual(case["status"], "verified")
+
     def test_a_plan_over_the_size_limit_goes_back_with_its_measure(self):
         case = self.base.run_with(
             dict(plan(), gaps=[]), verdict("revise"), dict(plan(test="x" * 32001), gaps=[]),

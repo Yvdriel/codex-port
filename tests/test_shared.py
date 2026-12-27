@@ -161,22 +161,22 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(s.extend(task, data, ["src/engine.py"]), [])
         self.assertEqual(s.extend(task, data, ["src/extra.py", "src/engine.py"]), ["src/extra.py"])
         self.assertEqual(s.scope("demo"), ["count", "src/engine.py", "src/extra.py"])
-        for name in "abcdefg":
+        for name in "abcdefghijk":
             (self.root / f"src/{name}.py").write_text("0")
-        with self.assertRaisesRegex(ValueError, "one to 8"):
-            s.extend(task, data, [f"src/{name}.py" for name in "abcdefg"])
+        with self.assertRaisesRegex(ValueError, "one to 12"):
+            s.extend(task, data, [f"src/{name}.py" for name in "abcdefghijk"])
         self.assertEqual(data["borrow"], ["src/engine.py", "src/extra.py"])
 
     def test_a_new_diagnosis_replaces_a_full_loan_once(self):
         s, task = Scheduler(self.p, self.db), self.p.items["demo"]
-        full = [f"src/old{i}.py" for i in range(8)]
+        full = [f"src/old{i}.py" for i in range(12)]
         data = {"borrow": full}
-        with self.assertRaisesRegex(ValueError, "one to 8"):
+        with self.assertRaisesRegex(ValueError, "one to 12"):
             s.extend(task, data, ["src/engine.py"])
         self.assertEqual(s.extend(task, data, ["src/engine.py"], anew=True), ["src/engine.py"])
         self.assertEqual(data["borrow"], ["src/engine.py"])
         data["borrow"] = full
-        with self.assertRaisesRegex(ValueError, "one to 8"):
+        with self.assertRaisesRegex(ValueError, "one to 12"):
             s.extend(task, data, ["src/extra.py"], anew=True)
 
     def test_shared_edit_keeps_every_verified_case(self):
