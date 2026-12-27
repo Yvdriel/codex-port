@@ -287,9 +287,9 @@ class CaptureTests(Base):
         self.assertEqual((saved["probed"], saved["round"], len(saved["captures"])), (1, 1, 1))
         self.assertTrue(saved["captures"][0].startswith("probe.demo/"))
         first, second = self.requests()
-        self.assertEqual((first["prober"], first["capture"], first["probes_left"]), ("probe", "probe.demo", 32))
+        self.assertEqual((first["prober"], first["capture"], first["probes_left"]), ("probe", "probe.demo", 40))
         self.assertEqual((second["captures"], second["saved_pairs"], second["probes_left"]),
-                         (saved["captures"], saved["captures"], 31))
+                         (saved["captures"], saved["captures"], 39))
         spec = json.loads(next((f.p.local / "runs").rglob("probe.json")).read_text())
         self.assertEqual((spec["id"], spec["capture"], spec["input"]), ("demo", "probe.demo", "count"))
 
