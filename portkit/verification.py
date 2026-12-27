@@ -852,8 +852,12 @@ async def consult(s, task, req, folder):
             new = s.extend(task, data, wanted, anew=True)
         except ValueError as exc:
             raise EvidenceUnavailable(f"{note} {exc}", [gap("ownership", f"{exc}. {note}")]) from exc
-        wrong = "" if actions else (answer.get("plan") or "").strip()
+        wrong = (answer.get("plan") or "").strip()
         if request := observation_request(s, task, data, (answer.get("evidence") or "").strip(), wrong):
+            if wrong and actions:
+                # A trial that must pass a wrong step drops every edit. The step goes first, the repair follows.
+                data.update(actions=actions, triage_report=location)
+                save(p, db, key, data)
             raise request
         if new:
             actions = actions or [f"Change {', '.join(data['borrow'])} as diagnosed. {note}"]

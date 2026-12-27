@@ -86,11 +86,13 @@ class RequestTests(unittest.TestCase):
         self.assertRegex(text, r"refused answer is in \S+/result\.json")
         self.assertEqual(case["status"], "verified")
 
-    def test_a_diagnosis_with_actions_repairs_before_the_plan_changes(self):
+    def test_a_wrong_step_is_corrected_before_its_diagnosed_repair(self):
         both = dict(test_shared.triage(), plan="Step 1 is wrong")
-        case = self.base.run_with(dict(plan(), gaps=[]), verdict("repair"), blocked(evidence=""), both,
-                                  test_shared.fix(("count", "0", "1")), verdict())
-        self.assertEqual(self.base.calls.count("plan"), 1)
+        case = self.base.run_with(
+            dict(plan(), gaps=[]), verdict("repair"), blocked(evidence=""), both, dict(plan(test="better"), gaps=[]),
+            verdict("repair"), test_shared.fix(("count", "0", "1")), verdict())
+        self.assertEqual(self.base.calls[2:7], ["implementation", "triage", "plan", "review", "implementation"])
+        self.assertEqual(self.base.briefs[6]["repair_steps"], ["Expose the counter"])
         self.assertEqual(case["status"], "verified")
 
     def test_requests_are_bounded(self):
