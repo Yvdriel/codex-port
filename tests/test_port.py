@@ -177,6 +177,14 @@ pass = "ONE PASS"
         with self.assertRaisesRegex(ValueError, "STOP"):
             asyncio.run(execute(self.p, self.db, "recover", pause))
 
+    def test_check_that_stops_at_a_pause_does_not_park_its_case(self):
+        code = "import pathlib, sys; pathlib.Path(sys.argv[1]).touch(); sys.exit(77)"
+        self.p.checks["counter"].update(argv=[sys.executable, "-c", code, str(self.p.stop)], unavailable_exit=77)
+        asyncio.run(execute(self.p, self.db, "start", None))
+        state = self.state()
+        self.assertEqual(state["phase"], "paused")
+        self.assertNotIn("evidence", [task["status"] for task in state["tasks"]])
+
     def test_nested_lookup_and_lock(self):
         inner = self.root / "src"
         inner.mkdir()

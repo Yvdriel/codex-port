@@ -580,6 +580,7 @@ class Scheduler:
                     log = await check(self.p, key, folder, changed=self.trial_files, lane=lane, **kwargs)
                 except EvidenceUnavailable:
                     self.searched.discard(key)  # Someone may have edited the source by hand.
+                    self.guard()  # A check that saw the pause is interrupted, not without evidence.
                     raise
         self.ran.add(key)
         return log
