@@ -292,10 +292,10 @@ def observation_request(s, task, data, wanted, wrong=""):
     """Let the planner obtain what a repair misses. Only a planner can ask for a probe or change a step."""
     if not s.p.config.get("verification", {}).get("prober"):
         wanted = ""
-    if (not (wanted or wrong) or not task.get("evidence_gate") or not data.get("plan") or data.get("unblock")
+    if (not (wanted or wrong) or not task.get("evidence_gate") or not data.get("plan")
             or data.get("asked", 0) >= OBSERVATIONS):
         return None
-    for field in ("actions", "triage"):
+    for field in ("actions", "triage", "unblock"):  # The plan may name the missing source again, within UNBLOCKS.
         data.pop(field, None)
     data.update(asked=data.get("asked", 0) + 1, round=0)
     save(s.p, s.db, task["id"], data)

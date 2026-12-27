@@ -67,6 +67,15 @@ class RequestTests(unittest.TestCase):
         self.assertIn("keep every requirement", self.base.briefs[4]["context"]["missing"])
         self.assertEqual(case["status"], "verified")
 
+    def test_a_missing_source_that_needs_an_observation_first_reaches_the_planner(self):
+        first = dict(plan(blocker="Needs the engine"), gaps=[test_shared.OWN])
+        ask = dict(test_shared.triage(actions=()), evidence=WANT)
+        (self.root / "count").write_text("1")
+        case = self.base.run_with(first, ask, dict(plan(test="better"), gaps=[]), verdict())
+        self.assertEqual(self.base.calls[:3], ["plan", "triage", "plan"])
+        self.assertIn(WANT, self.base.briefs[2]["context"]["missing"])
+        self.assertEqual(case["status"], "verified")
+
     def test_a_diagnosis_with_actions_repairs_before_the_plan_changes(self):
         both = dict(test_shared.triage(), plan="Step 1 is wrong")
         case = self.base.run_with(dict(plan(), gaps=[]), verdict("repair"), blocked(evidence=""), both,
