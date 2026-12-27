@@ -238,6 +238,25 @@ class ReviewTests(Base):
         result = self.f.simulate([self.edit("1"), verdict("revise"), steps("builds"), verdict()])
         self.assertEqual((self.f.calls, result["phase"]), (["implementation", "review", "plan", "review"], "complete"))
 
+    def test_a_planner_keeps_steps_by_number(self):
+        f = self.f
+        (f.root / "count").write_text("1")
+        second = dict(steps("builds"), keep=[1])
+        result = f.simulate([steps("measures", "rejects"), second, verdict()])
+        self.assertEqual((f.calls, result["phase"]), (["plan", "plan", "review"], "complete"))
+        self.assertEqual([s["test"] for s in state(f.p, f.db, "demo")["plan"]["steps"]], ["measures", "builds"])
+        self.assertNotIn("keep", state(f.p, f.db, "demo")["plan"])
+        shown = self.requests("plan")
+        self.assertNotIn("plan_steps", shown[0])
+        self.assertEqual([(s["step"], s["characters"]) for s in shown[1]["plan_steps"]], [(1, 8), (2, 7)])
+
+    def test_an_unknown_kept_step_goes_back_to_the_planner(self):
+        f = self.f
+        (f.root / "count").write_text("1")
+        result = f.simulate([steps("rejects"), dict(steps("builds"), keep=[2]), steps("builds"), verdict()])
+        self.assertEqual((f.calls, result["phase"]), (["plan"] * 3 + ["review"], "complete"))
+        self.assertIn("keep names steps [2]", self.requests("plan")[2]["missing"])
+
     def test_changed_input_resets_the_turns_of_a_verified_case(self):
         f = self.f
         (f.root / "count").write_text("1")
