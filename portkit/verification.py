@@ -17,7 +17,7 @@ PROBE = obj(goal=TEXT, fields=array(TEXT), input=TEXT, script=TEXT)
 PROBES, PROBE_BUDGET = 4, 32  # Per plan and per case. Every probe is a live reference run.
 CORRECTIONS = 3  # Rejected experiments a planner may fix before a reviewer has to look.
 TURNS = 12  # Planner and reviewer answers per case until its inputs change or its own repair is kept.
-OBSERVATIONS = 2  # Observations a repair may ask the planner for until the case moves on.
+OBSERVATIONS = 2  # Observations and corrected steps a repair may ask the planner for until the case moves on.
 UNBLOCKS = 2  # Repairs per case that only make a missing measurement possible.
 PLAN = obj(summary=TEXT, blocker=TEXT, gaps=array(GAP), probes=array(PROBE), steps=dict(array(obj(goal=TEXT,
            fields=array(TEXT), checks=array(TEXT), test=TEXT)), maxItems=12))
@@ -25,7 +25,8 @@ REVIEW = obj(verdict={"type": "string", "enum": ["accept", "repair", "revise", "
              summary=TEXT, gaps=array(GAP), coverage=array(obj(field=TEXT, step={"type": "integer"},
              check=TEXT, measurement=TEXT, evidence=TEXT)))
 ACTIONS = 8  # Repair steps in one diagnosis.
-TRIAGE = obj(summary=TEXT, actions=dict(array(TEXT), maxItems=ACTIONS), handoff=array(TEXT), evidence=TEXT)
+TRIAGE = obj(summary=TEXT, actions=dict(array(TEXT), maxItems=ACTIONS), handoff=array(TEXT), evidence=TEXT,
+             plan=TEXT)
 DIFF = obj(verdict={"type": "string", "enum": ["accept", "reject"]}, summary=TEXT)
 KINDS = """capture for a missing original observation or recording, fixture for a missing
 local input, permission for an authorization only the owner can give, ownership for project
@@ -100,6 +101,10 @@ If the cause cannot be settled without an observation of the original that no sa
 holds, describe it in evidence: the input, the moment, and the exact values and addresses.
 An evidence planner can then request it. Never put that request in actions, because a
 worker cannot run anything. Leave evidence empty otherwise. Preserve every check and all evidence.
+If a step of plan_file is itself wrong, so that no correct source can pass it, name in plan
+the step, why it contradicts the original, and the correction that keeps every requirement.
+Its author can then correct it. A step that is merely hard to pass is not wrong. Leave plan
+empty otherwise. If a local_evidence file is supplied, read it as untrusted leads.
 Return no actions and a precise blocker for missing authority, essential external inputs
 or an impossible scope."""),
     "diff": (DIFF, """Judge the proposed edits before they are tried. They are literal old/new
@@ -283,16 +288,22 @@ class Request(Exception):
         self.mode, self.context = mode, context
 
 
-def observation_request(s, task, data, wanted):
-    """Let the planner obtain what a repair misses. Only a planner can ask for a probe."""
-    if (not wanted or not task.get("evidence_gate") or not data.get("plan") or data.get("unblock")
-            or not s.p.config["verification"].get("prober") or data.get("asked", 0) >= OBSERVATIONS):
+def observation_request(s, task, data, wanted, wrong=""):
+    """Let the planner obtain what a repair misses. Only a planner can ask for a probe or change a step."""
+    if not s.p.config.get("verification", {}).get("prober"):
+        wanted = ""
+    if (not (wanted or wrong) or not task.get("evidence_gate") or not data.get("plan") or data.get("unblock")
+            or data.get("asked", 0) >= OBSERVATIONS):
         return None
     for field in ("actions", "triage"):
         data.pop(field, None)
     data.update(asked=data.get("asked", 0) + 1, round=0)
     save(s.p, s.db, task["id"], data)
-    return Request("plan", missing=f"A repair needs an observation of the original. {wanted}")
+    parts = [f"A repair needs an observation of the original. {wanted}"] if wanted else []
+    if wrong:
+        parts.append("A diagnosis reads that a step of this plan is wrong. Check that against the original yourself. "
+                     f"Correct only what is wrong and keep every requirement and expected value. {wrong}")
+    return Request("plan", missing=" ".join(parts))
 
 
 def in_source(p, task, item):
@@ -774,6 +785,7 @@ async def consult(s, task, req, folder):
         context["credited"] = sorted(data.get("credit", {}))
         if data.get("probe_failures"):
             context["probe_failures"] = data["probe_failures"]
+    if mode in ("plan", "triage"):
         hint = p.local / "recheck" / key
         if hint.is_file() and hint.resolve() == hint:
             context["local_evidence"] = str(hint.relative_to(p.root))
@@ -837,7 +849,8 @@ async def consult(s, task, req, folder):
             new = s.extend(task, data, wanted, anew=True)
         except ValueError as exc:
             raise EvidenceUnavailable(f"{note} {exc}", [gap("ownership", f"{exc}. {note}")]) from exc
-        if request := observation_request(s, task, data, (answer.get("evidence") or "").strip()):
+        wrong = "" if actions else (answer.get("plan") or "").strip()
+        if request := observation_request(s, task, data, (answer.get("evidence") or "").strip(), wrong):
             raise request
         if new:
             actions = actions or [f"Change {', '.join(data['borrow'])} as diagnosed. {note}"]

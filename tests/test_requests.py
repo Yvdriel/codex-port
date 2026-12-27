@@ -52,6 +52,28 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(self.base.calls[2:5], ["implementation", "triage", "plan"])
         self.assertEqual(case["status"], "verified")
 
+    def test_diagnosis_of_a_wrong_step_reaches_its_author(self):
+        del self.p.config["verification"]["prober"]
+        lead = self.root / ".port/local/recheck/demo"
+        lead.parent.mkdir(exist_ok=True)
+        lead.write_text("Replay the session")
+        wrong = dict(test_shared.triage(actions=()), plan="Step 1 replays without keepers")
+        case = self.base.run_with(
+            dict(plan(), gaps=[]), verdict("repair"), blocked(evidence=""), wrong, dict(plan(test="better"), gaps=[]),
+            verdict("repair"), test_shared.fix(("count", "0", "1")), verdict())
+        self.assertEqual(self.base.calls[2:5], ["implementation", "triage", "plan"])
+        self.assertEqual(self.base.briefs[3]["context"]["local_evidence"], ".port/local/recheck/demo")
+        self.assertIn("Step 1 replays without keepers", self.base.briefs[4]["context"]["missing"])
+        self.assertIn("keep every requirement", self.base.briefs[4]["context"]["missing"])
+        self.assertEqual(case["status"], "verified")
+
+    def test_a_diagnosis_with_actions_repairs_before_the_plan_changes(self):
+        both = dict(test_shared.triage(), plan="Step 1 is wrong")
+        case = self.base.run_with(dict(plan(), gaps=[]), verdict("repair"), blocked(evidence=""), both,
+                                  test_shared.fix(("count", "0", "1")), verdict())
+        self.assertEqual(self.base.calls.count("plan"), 1)
+        self.assertEqual(case["status"], "verified")
+
     def test_requests_are_bounded(self):
         case = self.base.run_with(
             dict(plan(), gaps=[]), verdict("repair"), blocked(), dict(plan(test="better"), gaps=[]),
