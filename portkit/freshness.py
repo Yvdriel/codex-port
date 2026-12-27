@@ -256,7 +256,8 @@ def refresh(project, db, changed=None, broken=None):
         db.execute("DELETE FROM meta WHERE key=?", (f"fresh:{key}",))
         name = f"verify:{project.version}:{key}"
         data = json.loads(meta(db, name) or "{}")
-        if any([data.pop(field, None) for field in ("approved", "turns")]):
+        # An approval settled the plans before it. The next one starts with a full allowance.
+        if any([data.pop(field, None) for field in ("approved", "turns", "round", "corrections")]):
             put(db, name, json.dumps(data))
         event(db, key, "pending", reason)
     return set(stale)

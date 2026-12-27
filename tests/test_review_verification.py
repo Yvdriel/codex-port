@@ -242,7 +242,17 @@ class ReviewTests(Base):
             refresh(f.p, f.db, changed={"count": "other"})
         self.assertEqual(snapshot(f.p, f.db)["tasks"][0]["status"], "pending")
         saved = state(f.p, f.db, "demo")
-        self.assertFalse({"turns", "approved"} & saved.keys())
+        self.assertFalse({"turns", "approved", "round"} & saved.keys())
+
+    def test_an_approval_restores_the_plans_of_a_reopened_case(self):
+        f = self.f
+        (f.root / "count").write_text("1")
+        f.simulate([steps("measures"), verdict()])
+        save(f.p, f.db, "demo", dict(state(f.p, f.db, "demo"), round=3))
+        with f.db:
+            refresh(f.p, f.db, changed={"count": "other"})
+        result = f.simulate([verdict("revise"), steps("builds"), verdict()], "resume")
+        self.assertEqual((f.calls[-3:], result["phase"]), (["review", "plan", "review"], "complete"))
 
     def test_diagnosis_is_no_planning_turn(self):
         f = self.f
